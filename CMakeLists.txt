@@ -7,11 +7,15 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(EASYIEX_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
 option(EASYIEX_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(EASYIEX_ENABLE_COVERAGE "Enable code coverage instrumentation" OFF)
 option(EASYIEX_BUILD_TESTS "Build GTest unit and E2E test suite" ON)
 option(EASYIEX_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
 
 if(EASYIEX_ENABLE_ASAN AND EASYIEX_ENABLE_TSAN)
     message(FATAL_ERROR "EASYIEX_ENABLE_ASAN and EASYIEX_ENABLE_TSAN cannot be enabled together")
+endif()
+if(EASYIEX_ENABLE_COVERAGE AND (EASYIEX_ENABLE_ASAN OR EASYIEX_ENABLE_TSAN))
+    message(FATAL_ERROR "EASYIEX_ENABLE_COVERAGE cannot be enabled together with EASYIEX_ENABLE_ASAN or EASYIEX_ENABLE_TSAN")
 endif()
 
 add_library(easyiex_warnings INTERFACE)
@@ -27,6 +31,21 @@ if(EASYIEX_ENABLE_ASAN)
 elseif(EASYIEX_ENABLE_TSAN)
     target_compile_options(easyiex_sanitizers INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
     target_link_options(easyiex_sanitizers INTERFACE -fsanitize=thread)
+endif()
+
+add_library(easyiex_coverage INTERFACE)
+add_library(easyiex_coverage_link INTERFACE)
+if(EASYIEX_ENABLE_COVERAGE)
+    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_options(easyiex_coverage INTERFACE -O0 -g -fprofile-instr-generate -fcoverage-mapping)
+        target_link_options(easyiex_coverage_link INTERFACE -fprofile-instr-generate -fcoverage-mapping)
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        target_compile_options(easyiex_coverage INTERFACE -O0 -g --coverage)
+        target_link_options(easyiex_coverage_link INTERFACE --coverage)
+    else()
+        message(FATAL_ERROR "EASYIEX_ENABLE_COVERAGE requires GCC or Clang (found ${CMAKE_CXX_COMPILER_ID})")
+    endif()
+    target_link_libraries(easyiex_coverage INTERFACE easyiex_coverage_link)
 endif()
 
 find_library(PCAP_LIB pcap REQUIRED)
@@ -60,9 +79,11 @@ target_link_libraries(easyiex_lib
         Parquet::parquet_shared
         Boost::boost
         Threads::Threads
+        easyiex_coverage_link
     PRIVATE
         easyiex_warnings
         easyiex_sanitizers
+        easyiex_coverage
 )
 
 add_executable(main src/main.cc)
@@ -85,6 +106,7 @@ if(EASYIEX_BUILD_TESTS)
             GTest::gtest_main
             easyiex_warnings
             easyiex_sanitizers
+            easyiex_coverage
     )
     gtest_discover_tests(easyiex_tests)
 endif()

@@ -51,6 +51,15 @@
         "CMAKE_BUILD_TYPE": "RelWithDebInfo",
         "EASYIEX_BUILD_FUZZERS": "ON"
       }
+    },
+    {
+      "name": "coverage",
+      "displayName": "Code Coverage",
+      "binaryDir": "${sourceDir}/build-coverage",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Debug",
+        "EASYIEX_ENABLE_COVERAGE": "ON"
+      }
     }
   ],
   "buildPresets": [
@@ -58,7 +67,8 @@
     { "name": "release", "configurePreset": "release" },
     { "name": "asan-ubsan", "configurePreset": "asan-ubsan" },
     { "name": "tsan", "configurePreset": "tsan" },
-    { "name": "fuzz", "configurePreset": "fuzz" }
+    { "name": "fuzz", "configurePreset": "fuzz" },
+    { "name": "coverage", "configurePreset": "coverage" }
   ],
   "testPresets": [
     {
@@ -79,6 +89,14 @@
     {
       "name": "tsan",
       "configurePreset": "tsan",
+      "output": { "outputOnFailure": true }
+    },
+    {
+      "name": "coverage",
+      "configurePreset": "coverage",
+      "environment": {
+        "LLVM_PROFILE_FILE": "${sourceDir}/build-coverage/coverage-%p-%m.profraw"
+      },
       "output": { "outputOnFailure": true }
     }
   ]
