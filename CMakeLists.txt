@@ -97,7 +97,10 @@ if(EASYIEX_BUILD_TESTS)
     add_executable(easyiex_tests
         tests/test_endian_utils.cc
         tests/test_symbol_dict_worker.cc
+        tests/test_table_builders.cc
+        tests/test_time_utils.cc
         tests/test_tops_e2e.cc
+        tests/test_tops_workers.cc
     )
     target_link_libraries(easyiex_tests
         PRIVATE
