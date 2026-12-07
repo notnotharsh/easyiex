@@ -1,4 +1,6 @@
 build
+build-*
 pcaps
 .vscode
 compile_commands.json
+output

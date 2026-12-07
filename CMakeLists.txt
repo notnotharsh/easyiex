@@ -5,9 +5,37 @@ set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-include_directories(${CMAKE_SOURCE_DIR}/include)
+option(EASYIEX_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(EASYIEX_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
+option(EASYIEX_BUILD_TESTS "Build GTest unit and E2E test suite" ON)
+option(EASYIEX_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
 
-add_executable(main
+if(EASYIEX_ENABLE_ASAN AND EASYIEX_ENABLE_TSAN)
+    message(FATAL_ERROR "EASYIEX_ENABLE_ASAN and EASYIEX_ENABLE_TSAN cannot be enabled together")
+endif()
+
+add_library(easyiex_warnings INTERFACE)
+target_compile_options(easyiex_warnings INTERFACE
+    -Wall
+    -Wextra
+)
+
+add_library(easyiex_sanitizers INTERFACE)
+if(EASYIEX_ENABLE_ASAN)
+    target_compile_options(easyiex_sanitizers INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
+    target_link_options(easyiex_sanitizers INTERFACE -fsanitize=address,undefined)
+elseif(EASYIEX_ENABLE_TSAN)
+    target_compile_options(easyiex_sanitizers INTERFACE -fsanitize=thread -fno-omit-frame-pointer)
+    target_link_options(easyiex_sanitizers INTERFACE -fsanitize=thread)
+endif()
+
+find_library(PCAP_LIB pcap REQUIRED)
+find_package(Arrow REQUIRED)
+find_package(Parquet REQUIRED)
+find_package(Boost REQUIRED)
+find_package(Threads REQUIRED)
+
+add_library(easyiex_lib STATIC
     include/utils/structures.h
     include/utils/worker_pool.h
     include/persistence/table_builder_base.h
@@ -16,7 +44,6 @@ add_executable(main
     include/processors/tops_workers/trade_report_worker.h
     include/processors/tops_workers/trade_break_worker.h
     include/processors/tops_workers/official_price_worker.h
-    src/main.cc
     src/processors/tops_processor.cc
     src/utils/endian_utils.cc
     src/utils/time_utils.cc
@@ -25,30 +52,50 @@ add_executable(main
     src/persistence/trade_break_table_builder.cc
     src/persistence/official_price_table_builder.cc
 )
-
-find_library(PCAP_LIB pcap REQUIRED)
-target_link_libraries(main PRIVATE ${PCAP_LIB})
-
-find_package(Arrow REQUIRED)
-target_link_libraries(main PRIVATE Arrow::arrow_shared)
-
-find_package(Parquet REQUIRED)
-target_link_libraries(main PRIVATE Parquet::parquet_shared)
-
-find_package(Boost REQUIRED)
-target_link_libraries(main PRIVATE Boost::boost)
-
-find_package(Threads REQUIRED)
-target_link_libraries(main PRIVATE Threads::Threads)
-
-enable_testing()
-find_package(GTest REQUIRED)
-include(GoogleTest)
-
-add_executable(easyiex_tests
-    tests/test_endian_utils.cc
-    tests/test_symbol_dict_worker.cc
-    src/utils/endian_utils.cc
+target_include_directories(easyiex_lib PUBLIC ${CMAKE_SOURCE_DIR}/include)
+target_link_libraries(easyiex_lib
+    PUBLIC
+        ${PCAP_LIB}
+        Arrow::arrow_shared
+        Parquet::parquet_shared
+        Boost::boost
+        Threads::Threads
+    PRIVATE
+        easyiex_warnings
+        easyiex_sanitizers
 )
-target_link_libraries(easyiex_tests PRIVATE GTest::gtest GTest::gtest_main Threads::Threads)
-gtest_discover_tests(easyiex_tests)
+
+add_executable(main src/main.cc)
+target_link_libraries(main PRIVATE easyiex_lib easyiex_warnings easyiex_sanitizers)
+
+if(EASYIEX_BUILD_TESTS)
+    enable_testing()
+    find_package(GTest REQUIRED)
+    include(GoogleTest)
+
+    add_executable(easyiex_tests
+        tests/test_endian_utils.cc
+        tests/test_symbol_dict_worker.cc
+        tests/test_tops_e2e.cc
+    )
+    target_link_libraries(easyiex_tests
+        PRIVATE
+            easyiex_lib
+            GTest::gtest
+            GTest::gtest_main
+            easyiex_warnings
+            easyiex_sanitizers
+    )
+    gtest_discover_tests(easyiex_tests)
+endif()
+
+if(EASYIEX_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "EASYIEX_BUILD_FUZZERS requires Clang (e.g. -DCMAKE_CXX_COMPILER=clang++)")
+    endif()
+
+    add_executable(fuzz_iex_header tests/fuzz/fuzz_iex_header.cc)
+    target_link_libraries(fuzz_iex_header PRIVATE easyiex_lib)
+    target_compile_options(fuzz_iex_header PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+    target_link_options(fuzz_iex_header PRIVATE -fsanitize=fuzzer,address,undefined)
+endif()

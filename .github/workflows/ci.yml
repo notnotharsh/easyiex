@@ -1,0 +1,146 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build & Test (${{ matrix.compiler }} / ${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+            preset: debug
+          - compiler: gcc
+            cc: gcc
+            cxx: g++
+            preset: release
+          - compiler: clang
+            cc: clang
+            cxx: clang++
+            preset: debug
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies + Apache Arrow/Parquet
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates lsb-release wget gnupg cmake ninja-build ccache \
+            libpcap-dev libboost-dev libgtest-dev ${{ matrix.compiler == 'clang' && 'clang' || 'g++' }}
+          wget -q https://apache.jfrog.io/artifactory/arrow/ubuntu/apache-arrow-apt-source-latest-noble.deb
+          sudo apt-get install -y ./apache-arrow-apt-source-latest-noble.deb
+          sudo apt-get update
+          sudo apt-get install -y libarrow-dev libparquet-dev
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-${{ matrix.compiler }}-${{ matrix.preset }}-${{ hashFiles('CMakeLists.txt', 'CMakePresets.json') }}
+          restore-keys: |
+            ccache-${{ matrix.compiler }}-${{ matrix.preset }}-
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+          CXX: ${{ matrix.cxx }}
+        run: cmake --preset ${{ matrix.preset }} -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }} -j$(nproc)
+
+      - name: Run unit & E2E tests
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  sanitizers:
+    name: Sanitizer (${{ matrix.preset }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [asan-ubsan, tsan]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates lsb-release wget gnupg cmake ccache \
+            libpcap-dev libboost-dev libgtest-dev g++
+          wget -q https://apache.jfrog.io/artifactory/arrow/ubuntu/apache-arrow-apt-source-latest-noble.deb
+          sudo apt-get install -y ./apache-arrow-apt-source-latest-noble.deb
+          sudo apt-get update
+          sudo apt-get install -y libarrow-dev libparquet-dev
+
+      - name: Configure & build
+        run: |
+          cmake --preset ${{ matrix.preset }} -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          cmake --build --preset ${{ matrix.preset }} -j$(nproc)
+
+      - name: Run tests under ${{ matrix.preset }}
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+          UBSAN_OPTIONS: print_stacktrace=1:halt_on_error=1
+          TSAN_OPTIONS: halt_on_error=1
+        run: ctest --preset ${{ matrix.preset }} --output-on-failure
+
+  fuzz-regression:
+    name: Fuzz Corpus Regression
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ca-certificates lsb-release wget gnupg cmake clang \
+            libpcap-dev libboost-dev
+          wget -q https://apache.jfrog.io/artifactory/arrow/ubuntu/apache-arrow-apt-source-latest-noble.deb
+          sudo apt-get install -y ./apache-arrow-apt-source-latest-noble.deb
+          sudo apt-get update
+          sudo apt-get install -y libarrow-dev libparquet-dev
+
+      - name: Build fuzzers and replay regression corpus
+        run: |
+          cmake --preset fuzz -DEASYIEX_BUILD_TESTS=OFF
+          cmake --build --preset fuzz --target fuzz_iex_header -j$(nproc)
+          ./build-fuzz/fuzz_iex_header -runs=0 tests/fuzz/corpus
+
+  format:
+    name: Formatting (clang-format)
+    runs-on: ubuntu-24.04
+    if: github.event_name == 'pull_request'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install clang-format
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-format
+
+      - name: Check formatting on changed C++ files
+        run: |
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+          CHANGED=$(git diff --name-only --diff-filter=ACMR "$BASE_SHA" HEAD -- '*.h' '*.hpp' '*.cc' '*.cpp' || true)
+          if [ -z "$CHANGED" ]; then
+            echo "No C++ files changed."
+            exit 0
+          fi
+          echo "Checking formatting on:"
+          echo "$CHANGED"
+          clang-format --dry-run --Werror $CHANGED
