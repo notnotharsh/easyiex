@@ -112,6 +112,15 @@ if(EASYIEX_BUILD_TESTS)
             easyiex_coverage
     )
     gtest_discover_tests(easyiex_tests)
+
+    add_executable(easyiex_stress_tests tests/test_worker_pool_stress.cc)
+    target_link_libraries(easyiex_stress_tests
+        PRIVATE easyiex_lib GTest::gtest GTest::gtest_main easyiex_warnings easyiex_sanitizers)
+    set(_stress_props LABELS "stress")
+    if(EASYIEX_ENABLE_TSAN)
+        list(APPEND _stress_props ENVIRONMENT "ARROW_DEFAULT_MEMORY_POOL=system")
+    endif()
+    gtest_discover_tests(easyiex_stress_tests PROPERTIES ${_stress_props})
 endif()
 
 if(EASYIEX_BUILD_FUZZERS)
