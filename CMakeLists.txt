@@ -25,7 +25,13 @@ target_compile_options(easyiex_warnings INTERFACE
 )
 
 add_library(easyiex_sanitizers INTERFACE)
-if(EASYIEX_ENABLE_ASAN)
+if(EASYIEX_BUILD_FUZZERS)
+    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        message(FATAL_ERROR "EASYIEX_BUILD_FUZZERS requires Clang (e.g. -DCMAKE_CXX_COMPILER=clang++)")
+    endif()
+    target_compile_options(easyiex_sanitizers INTERFACE -fsanitize=fuzzer-no-link,address,undefined -fno-omit-frame-pointer)
+    target_link_options(easyiex_sanitizers INTERFACE -fsanitize=address,undefined)
+elseif(EASYIEX_ENABLE_ASAN)
     target_compile_options(easyiex_sanitizers INTERFACE -fsanitize=address,undefined -fno-omit-frame-pointer)
     target_link_options(easyiex_sanitizers INTERFACE -fsanitize=address,undefined)
 elseif(EASYIEX_ENABLE_TSAN)
@@ -101,8 +107,10 @@ if(EASYIEX_BUILD_TESTS)
         tests/test_time_utils.cc
         tests/test_tops_bounds.cc
         tests/test_tops_e2e.cc
+        tests/test_tops_fuzz_corpus.cc
         tests/test_tops_workers.cc
     )
+    target_compile_definitions(easyiex_tests PRIVATE EASYIEX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     target_link_libraries(easyiex_tests
         PRIVATE
             easyiex_lib
@@ -125,12 +133,19 @@ if(EASYIEX_BUILD_TESTS)
 endif()
 
 if(EASYIEX_BUILD_FUZZERS)
-    if(NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-        message(FATAL_ERROR "EASYIEX_BUILD_FUZZERS requires Clang (e.g. -DCMAKE_CXX_COMPILER=clang++)")
+    set(EASYIEX_FUZZ_LINK_OPTIONS -fsanitize=fuzzer,address,undefined)
+    if(UNIX AND NOT APPLE)
+        list(APPEND EASYIEX_FUZZ_LINK_OPTIONS
+            "-Wl,--exclude-libs,libclang_rt.fuzzer-${CMAKE_SYSTEM_PROCESSOR}.a:libclang_rt.fuzzer.a")
     endif()
 
     add_executable(fuzz_iex_header tests/fuzz/fuzz_iex_header.cc)
     target_link_libraries(fuzz_iex_header PRIVATE easyiex_lib)
     target_compile_options(fuzz_iex_header PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
-    target_link_options(fuzz_iex_header PRIVATE -fsanitize=fuzzer,address,undefined)
+    target_link_options(fuzz_iex_header PRIVATE ${EASYIEX_FUZZ_LINK_OPTIONS})
+
+    add_executable(fuzz_tops_packet tests/fuzz/fuzz_tops_packet.cc)
+    target_link_libraries(fuzz_tops_packet PRIVATE easyiex_lib easyiex_warnings)
+    target_compile_options(fuzz_tops_packet PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+    target_link_options(fuzz_tops_packet PRIVATE ${EASYIEX_FUZZ_LINK_OPTIONS})
 endif()

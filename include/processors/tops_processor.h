@@ -18,7 +18,7 @@ public:
     static constexpr size_t kMinTradeMessageLength = 40;
     static constexpr size_t kMinOfficialPriceLength = 28;
 
-    TopsProcessor(std::string pcap_name);
+    explicit TopsProcessor(std::string pcap_name, std::string output_root = "output");
     void ProcessPacket(std::span<const std::byte> packet);
     void WriteToParquet();
     uint64_t TruncatedMessageCount() const noexcept { return truncated_message_count_; }
@@ -49,7 +49,7 @@ private:
     std::unordered_map<uint8_t, uint64_t> unknown_type_counts_;
     uint64_t truncated_message_count_ = 0;
 
-    static std::string SetupOutputDir(const std::string& pcap_name);
+    static std::string SetupOutputDir(const std::string& pcap_name, const std::string& output_root);
     void WriteShardMap() const;
     void ProcessSystemEventMessage(std::span<const std::byte> packet);
     void ProcessQuoteUpdateMessage(std::span<const std::byte> packet);

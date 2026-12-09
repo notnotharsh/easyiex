@@ -5,9 +5,9 @@
 #include <fstream>
 #include <iostream>
 
-std::string TopsProcessor::SetupOutputDir(const std::string& pcap_name) {
+std::string TopsProcessor::SetupOutputDir(const std::string& pcap_name, const std::string& output_root) {
     namespace fs = std::filesystem;
-    std::string out = "output/" + fs::path(pcap_name).stem().string();
+    std::string out = (fs::path(output_root) / fs::path(pcap_name).stem()).string();
     fs::create_directories(out + "/quotes");
     fs::create_directories(out + "/trades");
     fs::create_directories(out + "/breaks");
@@ -15,9 +15,9 @@ std::string TopsProcessor::SetupOutputDir(const std::string& pcap_name) {
     return out;
 }
 
-TopsProcessor::TopsProcessor(std::string pcap_name)
+TopsProcessor::TopsProcessor(std::string pcap_name, std::string output_root)
     : PcapProcessor(pcap_name),
-      output_dir_(SetupOutputDir(pcap_name)),
+      output_dir_(SetupOutputDir(pcap_name, output_root)),
       quote_pool_(output_dir_ + "/quotes/quotes_"),
       trade_pool_(output_dir_ + "/trades/trades_"),
       break_pool_(output_dir_ + "/breaks/breaks_"),
