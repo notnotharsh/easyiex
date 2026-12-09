@@ -99,6 +99,7 @@ if(EASYIEX_BUILD_TESTS)
         tests/test_symbol_dict_worker.cc
         tests/test_table_builders.cc
         tests/test_time_utils.cc
+        tests/test_tops_bounds.cc
         tests/test_tops_e2e.cc
         tests/test_tops_workers.cc
     )

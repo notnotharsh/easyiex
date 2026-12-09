@@ -1,26 +1,30 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <unordered_map>
 
-#include "utils/worker_pool.h"
 #include "processors/pcap_processor.h"
-#include "processors/tops_workers/quote_update_worker.h"
-#include "processors/tops_workers/trade_report_worker.h"
-#include "processors/tops_workers/trade_break_worker.h"
 #include "processors/tops_workers/official_price_worker.h"
+#include "processors/tops_workers/quote_update_worker.h"
+#include "processors/tops_workers/trade_break_worker.h"
+#include "processors/tops_workers/trade_report_worker.h"
+#include "utils/worker_pool.h"
 
 class TopsProcessor : public PcapProcessor<TopsProcessor> {
 public:
+    static constexpr size_t kMinBlockLength = 3;
+    static constexpr size_t kMinSystemEventLength = 12;
+    static constexpr size_t kMinQuoteUpdateLength = 44;
+    static constexpr size_t kMinTradeMessageLength = 40;
+    static constexpr size_t kMinOfficialPriceLength = 28;
+
     TopsProcessor(std::string pcap_name);
     void ProcessPacket(std::span<const std::byte> packet);
     void WriteToParquet();
+    uint64_t TruncatedMessageCount() const noexcept { return truncated_message_count_; }
 
 private:
-    enum class MarketSession : uint8_t {
-        PreMarket  = 0,
-        Regular    = 1,
-        PostMarket = 2
-    };
+    enum class MarketSession : uint8_t { PreMarket = 0, Regular = 1, PostMarket = 2 };
     MarketSession session_ = MarketSession::PreMarket;
     enum class TopsMessageType : uint8_t {
         SystemEventMessage = 0x53,
@@ -43,6 +47,7 @@ private:
     WorkerPool<OfficialPriceWorker, OfficialPriceMsg> official_pool_;
 
     std::unordered_map<uint8_t, uint64_t> unknown_type_counts_;
+    uint64_t truncated_message_count_ = 0;
 
     static std::string SetupOutputDir(const std::string& pcap_name);
     void WriteShardMap() const;
