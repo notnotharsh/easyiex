@@ -4,6 +4,46 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <ostream>
+#include <stdexcept>
+#include <string_view>
+
+namespace {
+
+std::string EscapeJsonString(std::string_view input) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    static constexpr std::string_view kEscSrc = "\"\\\b\f\n\r\t";
+    static constexpr std::string_view kEscDst = "\"\\bfnrt";
+    std::string out;
+    out.reserve(input.size());
+    for (char ch : input) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (const size_t idx = kEscSrc.find(ch); idx != std::string_view::npos) {
+            out.push_back('\\');
+            out.push_back(kEscDst[idx]);
+        } else if (c < 0x20 || c == 0x7f) {
+            out += "\\u00";
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+template <typename PoolT>
+void WritePoolShardMap(std::ostream& out, const PoolT& pool) {
+    bool first = true;
+    pool.ForEachWorker([&](int shard, const auto& worker) {
+        for (const auto& sym : worker.Symbols()) {
+            out << (first ? "\n" : ",\n") << "    \"" << EscapeJsonString(sym) << "\": " << shard;
+            first = false;
+        }
+    });
+}
+
+}  // namespace
 
 std::string TopsProcessor::SetupOutputDir(const std::string& pcap_name, const std::string& output_root) {
     namespace fs = std::filesystem;
@@ -159,40 +199,18 @@ void TopsProcessor::ProcessOfficialPriceMessage(std::span<const std::byte> packe
 }
 
 void TopsProcessor::WriteShardMap() const {
-    std::ofstream f(output_dir_ + "/shard_map.json");
+    const std::string path = output_dir_ + "/shard_map.json";
+    std::ofstream f(path);
     f << "{\n  \"quotes\": {";
-    bool first = true;
-    quote_pool_.ForEachWorker([&](int shard, const QuoteUpdateWorker& w) {
-        for (const auto& sym : w.Symbols()) {
-            f << (first ? "\n" : ",\n") << "    \"" << sym << "\": " << shard;
-            first = false;
-        }
-    });
+    WritePoolShardMap(f, quote_pool_);
     f << "\n  },\n  \"trades\": {";
-    first = true;
-    trade_pool_.ForEachWorker([&](int shard, const TradeReportWorker& w) {
-        for (const auto& sym : w.Symbols()) {
-            f << (first ? "\n" : ",\n") << "    \"" << sym << "\": " << shard;
-            first = false;
-        }
-    });
+    WritePoolShardMap(f, trade_pool_);
     f << "\n  },\n  \"breaks\": {";
-    first = true;
-    break_pool_.ForEachWorker([&](int shard, const TradeBreakWorker& w) {
-        for (const auto& sym : w.Symbols()) {
-            f << (first ? "\n" : ",\n") << "    \"" << sym << "\": " << shard;
-            first = false;
-        }
-    });
+    WritePoolShardMap(f, break_pool_);
     f << "\n  },\n  \"official_prices\": {";
-    first = true;
-    official_pool_.ForEachWorker([&](int shard, const OfficialPriceWorker& w) {
-        for (const auto& sym : w.Symbols()) {
-            f << (first ? "\n" : ",\n") << "    \"" << sym << "\": " << shard;
-            first = false;
-        }
-    });
+    WritePoolShardMap(f, official_pool_);
     f << "\n  }\n}\n";
+    if (!f) throw std::runtime_error("failed to write shard map: " + path);
 }
 
 void TopsProcessor::WriteToParquet() {
@@ -200,6 +218,7 @@ void TopsProcessor::WriteToParquet() {
     trade_pool_.Close();
     break_pool_.Close();
     official_pool_.Close();
+    WriteShardMap();
     for (const auto& [type, count] : unknown_type_counts_) {
         std::cout << "skipped unknown message type 0x" << std::hex << static_cast<int>(type) << ": " << std::dec
                   << count << (count == 1 ? " message" : " messages") << '\n';

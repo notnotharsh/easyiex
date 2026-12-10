@@ -132,6 +132,18 @@ if(EASYIEX_BUILD_TESTS)
         list(APPEND _stress_props ENVIRONMENT "ARROW_DEFAULT_MEMORY_POOL=system")
     endif()
     gtest_discover_tests(easyiex_stress_tests PROPERTIES ${_stress_props})
+
+    add_executable(test_shard_map tests/test_shard_map.cc)
+    target_link_libraries(test_shard_map
+        PRIVATE
+            easyiex_lib
+            GTest::gtest
+            GTest::gtest_main
+            easyiex_warnings
+            easyiex_sanitizers
+            easyiex_coverage
+    )
+    gtest_discover_tests(test_shard_map)
 endif()
 
 if(EASYIEX_BUILD_BENCHMARKS)

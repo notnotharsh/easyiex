@@ -89,6 +89,9 @@
     {
       "name": "tsan",
       "configurePreset": "tsan",
+      "environment": {
+        "ARROW_DEFAULT_MEMORY_POOL": "system"
+      },
       "output": { "outputOnFailure": true }
     },
     {
