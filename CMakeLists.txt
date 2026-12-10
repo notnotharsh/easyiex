@@ -108,6 +108,7 @@ if(EASYIEX_BUILD_TESTS)
         tests/test_tops_bounds.cc
         tests/test_tops_e2e.cc
         tests/test_tops_fuzz_corpus.cc
+        tests/test_tops_processor.cc
         tests/test_tops_workers.cc
     )
     target_compile_definitions(easyiex_tests PRIVATE EASYIEX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

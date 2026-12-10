@@ -21,10 +21,8 @@ TEST(ReadLittleEndian, Uint32LittleEndian) {
 }
 
 TEST(ReadLittleEndian, Uint64LittleEndian) {
-    std::array<std::byte, 8> data{
-        std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04},
-        std::byte{0x05}, std::byte{0x06}, std::byte{0x07}, std::byte{0x08}
-    };
+    std::array<std::byte, 8> data{std::byte{0x01}, std::byte{0x02}, std::byte{0x03}, std::byte{0x04},
+                                  std::byte{0x05}, std::byte{0x06}, std::byte{0x07}, std::byte{0x08}};
     EXPECT_EQ(ReadLittleEndian<uint64_t>(data), 0x0807060504030201ull);
 }
 
@@ -41,6 +39,30 @@ TEST(ReadLittleEndian, MaxUint32) {
 TEST(ReadLittleEndian, WithOffset) {
     std::array<std::byte, 4> data{std::byte{0x00}, std::byte{0x00}, std::byte{0x01}, std::byte{0x02}};
     EXPECT_EQ(ReadLittleEndian<uint16_t>(data, 2), 0x0201u);
+}
+
+template <typename... Ts>
+constexpr auto Bytes(Ts... xs) {
+    return std::array<std::byte, sizeof...(Ts)>{static_cast<std::byte>(xs)...};
+}
+
+TEST(ReadLittleEndian, SignedIntegersAndLimits) {
+    EXPECT_EQ(ReadLittleEndian<int16_t>(Bytes(0xFF, 0xFF)), -1);
+    EXPECT_EQ(ReadLittleEndian<int16_t>(Bytes(0x00, 0x80)), std::numeric_limits<int16_t>::min());
+    EXPECT_EQ(ReadLittleEndian<int16_t>(Bytes(0xFF, 0x7F)), std::numeric_limits<int16_t>::max());
+    EXPECT_EQ(ReadLittleEndian<int16_t>(Bytes(0xC7, 0xCF)), -12345);
+
+    EXPECT_EQ(ReadLittleEndian<int32_t>(Bytes(0xFF, 0xFF, 0xFF, 0xFF)), -1);
+    EXPECT_EQ(ReadLittleEndian<int32_t>(Bytes(0x00, 0x00, 0x00, 0x80)), std::numeric_limits<int32_t>::min());
+    EXPECT_EQ(ReadLittleEndian<int32_t>(Bytes(0xFF, 0xFF, 0xFF, 0x7F)), std::numeric_limits<int32_t>::max());
+    EXPECT_EQ(ReadLittleEndian<int32_t>(Bytes(0xAA, 0xBB, 0xC0, 0xBD, 0xF0, 0xFF), 2), -1000000);
+
+    EXPECT_EQ(ReadLittleEndian<int64_t>(Bytes(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF)), -1);
+    EXPECT_EQ(ReadLittleEndian<int64_t>(Bytes(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80)),
+              std::numeric_limits<int64_t>::min());
+    EXPECT_EQ(ReadLittleEndian<int64_t>(Bytes(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F)),
+              std::numeric_limits<int64_t>::max());
+    EXPECT_EQ(ReadLittleEndian<int64_t>(Bytes(0xEB, 0x7E, 0x16, 0x82, 0x0B, 0xEF, 0xDD, 0xEE)), -1234567890123456789LL);
 }
 
 static int64_t TickerToInt64(const char* s) {
@@ -68,4 +90,14 @@ TEST(Int64ToTicker, StripsTrailingSpaces) {
 
 TEST(Int64ToTicker, HyphenatedTicker) {
     EXPECT_EQ(Int64ToTicker(TickerToInt64("BRK-B   ")), "BRK-B");
+}
+
+TEST(Int64ToTicker, AllSpacesReturnsEmpty) {
+    EXPECT_EQ(Int64ToTicker(TickerToInt64("        ")), "");
+}
+
+TEST(Int64ToTicker, PreservesLeadingAndEmbeddedSpaces) {
+    EXPECT_EQ(Int64ToTicker(TickerToInt64("  AAPL  ")), "  AAPL");
+    EXPECT_EQ(Int64ToTicker(TickerToInt64("A B     ")), "A B");
+    EXPECT_EQ(Int64ToTicker(TickerToInt64(" A  B C ")), " A  B C");
 }

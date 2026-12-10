@@ -91,3 +91,29 @@ TEST(SymbolDictWorkerTest, SymbolsOrderingPaddingAndLifecycle) {
     w.Close();
     EXPECT_TRUE(w.Builder().closed);
 }
+
+TEST(SymbolDictWorkerTest, ThrowsOnUint16DictionaryOverflow) {
+    auto make_sym = [](uint32_t idx) {
+        char buf[8] = {' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '};
+        for (int i = 0; i < 4; ++i)
+            buf[i] = static_cast<char>('A' + ((idx >> (4 * i)) & 0xF));
+        return EncodeTicker(buf);
+    };
+
+    TestWorker w;
+    constexpr uint32_t kMaxSymbols = std::numeric_limits<uint16_t>::max();
+    for (uint32_t i = 0; i < kMaxSymbols; ++i) {
+        ASSERT_EQ(w.Resolve(make_sym(i)), static_cast<uint16_t>(i));
+    }
+    EXPECT_EQ(w.Symbols().size(), kMaxSymbols);
+    EXPECT_EQ(w.Resolve(make_sym(0)), 0);
+    EXPECT_EQ(w.Resolve(make_sym(kMaxSymbols - 1)), static_cast<uint16_t>(kMaxSymbols - 1));
+
+    try {
+        w.Resolve(make_sym(kMaxSymbols));
+        FAIL() << "Expected std::runtime_error on symbol dictionary overflow";
+    } catch (const std::runtime_error& e) {
+        EXPECT_STREQ(e.what(), "symbol dictionary overflow");
+    }
+    EXPECT_EQ(w.Symbols().size(), kMaxSymbols);
+}
