@@ -9,6 +9,7 @@ option(EASYIEX_ENABLE_ASAN "Enable AddressSanitizer and UndefinedBehaviorSanitiz
 option(EASYIEX_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(EASYIEX_ENABLE_COVERAGE "Enable code coverage instrumentation" OFF)
 option(EASYIEX_BUILD_TESTS "Build GTest unit and E2E test suite" ON)
+option(EASYIEX_BUILD_BENCHMARKS "Build benchmark executables" ON)
 option(EASYIEX_BUILD_FUZZERS "Build libFuzzer targets (requires Clang)" OFF)
 
 if(EASYIEX_ENABLE_ASAN AND EASYIEX_ENABLE_TSAN)
@@ -131,6 +132,25 @@ if(EASYIEX_BUILD_TESTS)
         list(APPEND _stress_props ENVIRONMENT "ARROW_DEFAULT_MEMORY_POOL=system")
     endif()
     gtest_discover_tests(easyiex_stress_tests PROPERTIES ${_stress_props})
+endif()
+
+if(EASYIEX_BUILD_BENCHMARKS)
+    add_executable(bench_tops_pcap benchmarks/bench_tops_pcap.cc)
+    target_link_libraries(bench_tops_pcap PRIVATE easyiex_lib easyiex_warnings easyiex_sanitizers)
+
+    if(EASYIEX_BUILD_TESTS)
+        add_test(
+            NAME bench_tops_pcap_smoke
+            COMMAND ${CMAKE_COMMAND}
+                -DBENCH_BIN=$<TARGET_FILE:bench_tops_pcap>
+                -P ${CMAKE_SOURCE_DIR}/tests/check_bench_smoke.cmake
+        )
+        set(_bench_props LABELS "bench")
+        if(EASYIEX_ENABLE_TSAN)
+            list(APPEND _bench_props ENVIRONMENT "ARROW_DEFAULT_MEMORY_POOL=system")
+        endif()
+        set_tests_properties(bench_tops_pcap_smoke PROPERTIES ${_bench_props})
+    endif()
 endif()
 
 if(EASYIEX_BUILD_FUZZERS)
