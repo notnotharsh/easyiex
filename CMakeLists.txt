@@ -103,6 +103,7 @@ if(EASYIEX_BUILD_TESTS)
 
     add_executable(easyiex_tests
         tests/test_endian_utils.cc
+        tests/test_pcap_processor.cc
         tests/test_symbol_dict_worker.cc
         tests/test_table_builders.cc
         tests/test_time_utils.cc

@@ -17,10 +17,11 @@ public:
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t* data, size_t size) {
-    if (size < 40) return 0;
-
     std::span<const std::byte> span{reinterpret_cast<const std::byte*>(data), size};
     DummyProcessor proc;
+    proc.ProcessFrame(span);
+    if (size < 40) return 0;
+
     auto info = proc.ProcessHeader(span.first(40));
     (void)info.version;
     (void)info.message_count;
