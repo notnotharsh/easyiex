@@ -1,5 +1,10 @@
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
 #include "persistence/official_price_table_builder.h"
 #include "persistence/quote_update_table_builder.h"
 #include "persistence/trade_break_table_builder.h"
@@ -81,4 +86,138 @@ TEST(TableBuilders, OfficialPriceMultiRowGroupGrowingDictAndSchema) {
                  {Type::UINT64, Type::STRING, Type::UINT8, Type::INT64, Type::UINT8});
     ExpectOfficialRow(*table, 0, 500, "IWM", 0x51, 2005000, 0x52);
     ExpectOfficialRow(*table, 1, 600, "DIA", 0x4D, 3907500, 0x4D);
+}
+
+TEST(TableBuilders, DoubleCloseIsIdempotentAcrossAllBuilders) {
+    TempDir tmp("builders_double_close");
+    const std::vector<std::string> syms{"AAPL"};
+
+    {
+        const auto path = tmp.path / "quotes.parquet";
+        QuoteUpdateTableBuilder b(syms, path.string(), /*flush_threshold=*/4);
+        b.AddRow({1000, 0, 100, 1502500, 1502600, 200, 0x00, 0x52});
+        EXPECT_NO_THROW(b.Close());
+        EXPECT_NO_THROW(b.Close());
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 1);
+        ExpectQuoteRow(*table, 0, 1000, "AAPL", 100, 1502500, 1502600, 200, 0x00, 0x52);
+    }
+
+    auto verify_trade = [&]<typename BuilderT>(const std::string& filename) {
+        const auto path = tmp.path / filename;
+        BuilderT b(syms, path.string(), /*flush_threshold=*/4);
+        b.AddRow({2000, 0, 50, 1502500, 9001, 0x80, 0x52});
+        EXPECT_NO_THROW(b.Close());
+        EXPECT_NO_THROW(b.Close());
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 1);
+        ExpectTradeRow(*table, 0, 2000, "AAPL", 50, 1502500, 9001, 0x80, 0x52);
+    };
+    verify_trade.template operator()<TradeReportTableBuilder>("trades.parquet");
+    verify_trade.template operator()<TradeBreakTableBuilder>("breaks.parquet");
+
+    {
+        const auto path = tmp.path / "official.parquet";
+        OfficialPriceTableBuilder b(syms, path.string(), /*flush_threshold=*/4);
+        b.AddRow({3000, 0, 0x51, 2005000, 0x52});
+        EXPECT_NO_THROW(b.Close());
+        EXPECT_NO_THROW(b.Close());
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 1);
+        ExpectOfficialRow(*table, 0, 3000, "AAPL", 0x51, 2005000, 0x52);
+    }
+}
+
+TEST(TableBuilders, ExactFlushThresholdBoundaries) {
+    constexpr size_t kThreshold = 3;
+    const std::vector<std::string> syms{"SPY"};
+
+    auto verify = [&]<typename BuilderT>(const std::string& name, auto make_row) {
+        TempDir tmp("builder_threshold_" + name);
+        for (size_t count : {kThreshold, kThreshold + 1}) {
+            const auto path = tmp.path / (name + "_" + std::to_string(count) + ".parquet");
+            BuilderT b(syms, path.string(), kThreshold);
+            for (size_t i = 0; i < count; ++i) {
+                b.AddRow(make_row(i));
+            }
+            b.Close();
+            auto [table, rgs] = ReadParquet(path);
+            EXPECT_EQ(rgs, count == kThreshold ? 1 : 2) << name << " count=" << count;
+            ASSERT_EQ(table->num_rows(), static_cast<int64_t>(count)) << name << " count=" << count;
+            for (size_t i = 0; i < count; ++i) {
+                EXPECT_EQ(ColumnAs<arrow::UInt64Array>(*table, "timestamp")->Value(static_cast<int64_t>(i)), 1000 + i);
+            }
+        }
+    };
+
+    verify.template operator()<QuoteUpdateTableBuilder>(
+        "quotes", [](size_t i) { return QuoteUpdate{1000 + i, 0, 100, 1500000, 1500100, 200, 0x00, 0x52}; });
+    verify.template operator()<TradeReportTableBuilder>("trades", [](size_t i) {
+        return TradeReport{1000 + i, 0, 50, 1500000, static_cast<int64_t>(9000 + i), 0x00, 0x52};
+    });
+    verify.template operator()<TradeBreakTableBuilder>("breaks", [](size_t i) {
+        return TradeBreak{1000 + i, 0, 50, 1500000, static_cast<int64_t>(9000 + i), 0x00, 0x52};
+    });
+    verify.template operator()<OfficialPriceTableBuilder>(
+        "official", [](size_t i) { return OfficialPrice{1000 + i, 0, 0x51, 1500000, 0x52}; });
+}
+
+TEST(TableBuilders, ExtremeNumericLimitsAndSymbolBoundaries) {
+    TempDir tmp("builders_limits");
+    const std::vector<std::string> syms{"", "ABCDEFGH"};
+    constexpr uint64_t kU64Max = std::numeric_limits<uint64_t>::max();
+    constexpr uint32_t kU32Max = std::numeric_limits<uint32_t>::max();
+    constexpr int64_t kI64Min = std::numeric_limits<int64_t>::min();
+    constexpr int64_t kI64Max = std::numeric_limits<int64_t>::max();
+    constexpr uint8_t kU8Max = std::numeric_limits<uint8_t>::max();
+
+    {
+        const auto path = tmp.path / "quotes.parquet";
+        QuoteUpdateTableBuilder b(syms, path.string(), /*flush_threshold=*/10);
+        b.AddRow({0, 0, 0, kI64Min, 0, 0, 0, 0});
+        b.AddRow({kU64Max, 1, kU32Max, kI64Max, kI64Min, kU32Max, kU8Max, kU8Max});
+        b.AddRow({0, 1, 0, 0, kI64Max, 0, 0, kU8Max});
+        b.Close();
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 3);
+        ExpectQuoteRow(*table, 0, 0, "", 0, kI64Min, 0, 0, 0, 0);
+        ExpectQuoteRow(*table, 1, kU64Max, "ABCDEFGH", kU32Max, kI64Max, kI64Min, kU32Max, kU8Max, kU8Max);
+        ExpectQuoteRow(*table, 2, 0, "ABCDEFGH", 0, 0, kI64Max, 0, 0, kU8Max);
+    }
+
+    auto verify_trade = [&]<typename BuilderT>(const std::string& filename) {
+        const auto path = tmp.path / filename;
+        BuilderT b(syms, path.string(), /*flush_threshold=*/10);
+        b.AddRow({0, 0, 0, kI64Min, kI64Min, 0, 0});
+        b.AddRow({kU64Max, 1, kU32Max, kI64Max, kI64Max, kU8Max, kU8Max});
+        b.AddRow({0, 0, 0, 0, 0, 0, 0});
+        b.Close();
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 3);
+        ExpectTradeRow(*table, 0, 0, "", 0, kI64Min, kI64Min, 0, 0);
+        ExpectTradeRow(*table, 1, kU64Max, "ABCDEFGH", kU32Max, kI64Max, kI64Max, kU8Max, kU8Max);
+        ExpectTradeRow(*table, 2, 0, "", 0, 0, 0, 0, 0);
+    };
+    verify_trade.template operator()<TradeReportTableBuilder>("trades.parquet");
+    verify_trade.template operator()<TradeBreakTableBuilder>("breaks.parquet");
+
+    {
+        const auto path = tmp.path / "official.parquet";
+        OfficialPriceTableBuilder b(syms, path.string(), /*flush_threshold=*/10);
+        b.AddRow({0, 0, 0, kI64Min, 0});
+        b.AddRow({kU64Max, 1, kU8Max, kI64Max, kU8Max});
+        b.AddRow({0, 1, 0, 0, 0});
+        b.Close();
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 3);
+        ExpectOfficialRow(*table, 0, 0, "", 0, kI64Min, 0);
+        ExpectOfficialRow(*table, 1, kU64Max, "ABCDEFGH", kU8Max, kI64Max, kU8Max);
+        ExpectOfficialRow(*table, 2, 0, "ABCDEFGH", 0, 0, 0);
+    }
 }

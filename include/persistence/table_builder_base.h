@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <arrow/api.h>
@@ -36,8 +37,10 @@ protected:
     }
 
     void CloseWriter() {
-        if (writer_) PARQUET_THROW_NOT_OK(writer_->Close());
-        if (outfile_) PARQUET_THROW_NOT_OK(outfile_->Close());
+        auto outfile = std::move(outfile_);
+        auto writer = std::move(writer_);
+        if (writer) PARQUET_THROW_NOT_OK(writer->Close());
+        if (outfile) PARQUET_THROW_NOT_OK(outfile->Close());
     }
 
     std::shared_ptr<arrow::Array> BuildSymbolColumn(std::shared_ptr<arrow::Array> symbol_ids) {
