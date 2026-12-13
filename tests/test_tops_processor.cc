@@ -174,6 +174,12 @@ TEST_F(TopsProcessorUnitTest, SessionStateTransitionsAndUnknownEventCodes) {
     proc.ProcessPacket(MakeQuoteBlock(7, "AAPL"));
     proc.ProcessPacket(MakeSystemEventBlock(0xFF));  // unknown: stays PostMarket
     proc.ProcessPacket(MakeQuoteBlock(8, "AAPL"));
+    proc.ProcessPacket(MakeSystemEventBlock('O'));  // PostMarket -> PreMarket
+    proc.ProcessPacket(MakeQuoteBlock(9, "AAPL"));
+    proc.ProcessPacket(MakeSystemEventBlock('R'));  // PreMarket -> Regular
+    proc.ProcessPacket(MakeQuoteBlock(10, "AAPL"));
+    proc.ProcessPacket(MakeSystemEventBlock('O'));  // Regular -> PreMarket
+    proc.ProcessPacket(MakeQuoteBlock(11, "AAPL"));
 
     proc.WriteToParquet();
 
@@ -181,11 +187,12 @@ TEST_F(TopsProcessorUnitTest, SessionStateTransitionsAndUnknownEventCodes) {
     ASSERT_EQ(files.size(), 1u);
     auto [table, rgs] = test_helpers::ReadParquet(files[0]);
     EXPECT_EQ(rgs, 1);
-    ASSERT_EQ(table->num_rows(), 8);
+    ASSERT_EQ(table->num_rows(), 11);
 
-    const std::array<uint8_t, 8> expected_sessions = {
+    const std::array<uint8_t, 11> expected_sessions = {
         kSessionPreMarket, kSessionRegular,    kSessionRegular,    kSessionPostMarket,
         kSessionPreMarket, kSessionPostMarket, kSessionPostMarket, kSessionPostMarket,
+        kSessionPreMarket, kSessionRegular,    kSessionPreMarket,
     };
     auto ts_col = test_helpers::ColumnAs<arrow::UInt64Array>(*table, "timestamp");
     auto session_col = test_helpers::ColumnAs<arrow::UInt8Array>(*table, "session");

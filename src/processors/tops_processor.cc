@@ -21,7 +21,7 @@ std::string EscapeJsonString(std::string_view input) {
         if (const size_t idx = kEscSrc.find(ch); idx != std::string_view::npos) {
             out.push_back('\\');
             out.push_back(kEscDst[idx]);
-        } else if (c < 0x20 || c == 0x7f) {
+        } else if (c < 0x20 || c >= 0x7f) {
             out += "\\u00";
             out.push_back(kHex[(c >> 4) & 0x0F]);
             out.push_back(kHex[c & 0x0F]);
@@ -113,6 +113,9 @@ void TopsProcessor::ProcessSystemEventMessage(std::span<const std::byte> packet)
     }
     uint8_t system_event = ReadLittleEndian<uint8_t>(packet, 3);
     switch (system_event) {
+        case 0x4f:
+            session_ = MarketSession::PreMarket;
+            break;  // 'O' Start of Messages
         case 0x53:
             session_ = MarketSession::PreMarket;
             break;  // 'S' Start of System Hours

@@ -104,7 +104,7 @@ struct StrictShardMapParser {
         while (pos < s.size()) {
             const auto c = static_cast<unsigned char>(s[pos++]);
             if (c == '"') return out;
-            if (c < 0x20) throw std::runtime_error("Unescaped control byte in JSON string");
+            if (c < 0x20 || c >= 0x7f) throw std::runtime_error("Unescaped control or non-ASCII byte in JSON string");
             if (c != '\\') {
                 out.push_back(static_cast<char>(c));
                 continue;
@@ -124,7 +124,7 @@ struct StrictShardMapParser {
                     if (d == 16u) throw std::runtime_error("Invalid hex in \\u escape");
                     cp = (cp << 4) | d;
                 }
-                if (cp > 0x7f) throw std::runtime_error("Unexpected non-ASCII \\u escape");
+                if (cp > 0xff) throw std::runtime_error("Unexpected \\u escape above 0x00ff");
                 out.push_back(static_cast<char>(cp));
             } else {
                 throw std::runtime_error("Invalid escape sequence");
@@ -273,12 +273,14 @@ TEST(ShardMapTest, SpecialCharacterSymbolsAreEscapedAndMatchParquet) {
     const std::string sym_quote_bs = "A\"B\\C";
     const std::string sym_named_ctrl = "\b\f\n\r\t";
     const std::string sym_raw_ctrl("X\x01\x1f\0\x7f", 5);
+    const std::string sym_high_bytes("Y\x80\xfe\xff", 4);
     const std::string sym_blank;
 
     WritePcap(pcap, {MakeMsg(0x53, 10, 0x52, 1000), MakeMsg(0x51, 42, 0x00, 1001, sym_quote_bs),
-                     MakeMsg(0x51, 42, 0x00, 1002, sym_blank), MakeMsg(0x54, 38, 0x00, 1003, sym_named_ctrl),
-                     MakeMsg(0x42, 38, 0x00, 1004, sym_raw_ctrl), MakeMsg(0x58, 26, 0x51, 1005, sym_quote_bs),
-                     MakeMsg(0x58, 26, 0x51, 1006, sym_raw_ctrl)});
+                     MakeMsg(0x51, 42, 0x00, 1002, sym_blank), MakeMsg(0x51, 42, 0x00, 1003, sym_high_bytes),
+                     MakeMsg(0x54, 38, 0x00, 1004, sym_named_ctrl), MakeMsg(0x42, 38, 0x00, 1005, sym_raw_ctrl),
+                     MakeMsg(0x58, 26, 0x51, 1006, sym_quote_bs), MakeMsg(0x58, 26, 0x51, 1007, sym_raw_ctrl),
+                     MakeMsg(0x58, 26, 0x51, 1008, sym_high_bytes)});
     TopsProcessor(pcap.string()).InitialPass();
 
     const fs::path out_dir = wd.tmp.path / "output" / "special_syms";
@@ -286,7 +288,8 @@ TEST(ShardMapTest, SpecialCharacterSymbolsAreEscapedAndMatchParquet) {
     EXPECT_NE(raw_json.find("A\\\"B\\\\C"), std::string::npos);
     EXPECT_NE(raw_json.find("\\b\\f\\n\\r\\t"), std::string::npos);
     EXPECT_NE(raw_json.find("X\\u0001\\u001f\\u0000\\u007f"), std::string::npos);
+    EXPECT_NE(raw_json.find("Y\\u0080\\u00fe\\u00ff"), std::string::npos);
 
-    VerifyAllTables(out_dir, StrictShardMapParser{raw_json}.Parse(), {sym_quote_bs, sym_blank}, {sym_named_ctrl},
-                    {sym_raw_ctrl}, {sym_quote_bs, sym_raw_ctrl});
+    VerifyAllTables(out_dir, StrictShardMapParser{raw_json}.Parse(), {sym_quote_bs, sym_blank, sym_high_bytes},
+                    {sym_named_ctrl}, {sym_raw_ctrl}, {sym_quote_bs, sym_raw_ctrl, sym_high_bytes});
 }
