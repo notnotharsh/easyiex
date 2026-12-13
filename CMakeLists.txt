@@ -102,6 +102,7 @@ if(EASYIEX_BUILD_TESTS)
     include(GoogleTest)
 
     add_executable(easyiex_tests
+        tests/test_cli_e2e.cc
         tests/test_endian_utils.cc
         tests/test_pcap_processor.cc
         tests/test_symbol_dict_worker.cc
@@ -113,7 +114,11 @@ if(EASYIEX_BUILD_TESTS)
         tests/test_tops_processor.cc
         tests/test_tops_workers.cc
     )
-    target_compile_definitions(easyiex_tests PRIVATE EASYIEX_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
+    add_dependencies(easyiex_tests main)
+    target_compile_definitions(easyiex_tests PRIVATE
+        EASYIEX_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
+        EASYIEX_MAIN_BIN="$<TARGET_FILE:main>"
+    )
     target_link_libraries(easyiex_tests
         PRIVATE
             easyiex_lib
