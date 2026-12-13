@@ -23,6 +23,7 @@
 namespace {
 
 constexpr size_t kQueueCapacity = 1u << 16;
+constexpr size_t kBatchSize = 512;
 using SeqMap = std::unordered_map<int64_t, uint64_t>;
 using CountMap = std::unordered_map<std::string, int64_t>;
 
@@ -81,6 +82,19 @@ struct ThrottledWorker : RecordingWorker {
         RecordingWorker::Process(msg);
     }
 };
+
+std::vector<int64_t> KeysForShards(int n_workers) {
+    std::vector<int64_t> keys(static_cast<size_t>(n_workers), -1);
+    int found = 0;
+    for (int64_t k = 1; found < n_workers; ++k) {
+        const size_t s = std::hash<int64_t>{}(k) % static_cast<size_t>(n_workers);
+        if (keys[s] == -1) {
+            keys[s] = k;
+            ++found;
+        }
+    }
+    return keys;
+}
 
 template <typename WorkerT>
 void VerifyMockPool(const WorkerPool<WorkerT, SeqMsg>& pool, int n_workers, const std::string& expected_base,
@@ -287,4 +301,34 @@ TEST(WorkerPoolStress, RepeatedStartDispatchCloseLifecycle) {
         EXPECT_EQ(W::g_closes.load() - close0, 4u);
         EXPECT_EQ(W::g_order_errors.load(), err0);
     }
+}
+
+TEST(WorkerPoolUnit, BatchBoundariesAndShardRouting) {
+    for (const std::vector<size_t>& counts :
+         {std::vector<size_t>{2 * kBatchSize + 73, kBatchSize, kBatchSize - 1, 0},
+          std::vector<size_t>{2 * kBatchSize + 73, kBatchSize + 1, kBatchSize, kBatchSize - 1, 1}}) {
+        const int n_workers = static_cast<int>(counts.size());
+        const auto keys = KeysForShards(n_workers);
+        const std::string base = "batch_" + std::to_string(n_workers);
+        WorkerPool<RecordingWorker, SeqMsg> pool(base, n_workers);
+        SeqMap sent_seq;
+        size_t expected_total = 0;
+        for (int s = 0; s < n_workers; ++s) {
+            const int64_t key = keys[s];
+            for (size_t i = 0; i < counts[s]; ++i)
+                pool.Dispatch(key, SeqMsg{key, sent_seq[key]++});
+            expected_total += counts[s];
+        }
+        pool.Close();
+
+        VerifyMockPool(pool, n_workers, base, sent_seq, expected_total);
+        pool.ForEachWorker([&](int idx, const RecordingWorker& w) { EXPECT_EQ(w.processed, counts[idx]); });
+    }
+
+    WorkerPool<RecordingWorker, SeqMsg> clamped("clamped_", 0);
+    SeqMap sent_seq;
+    for (size_t i = 0; i < kBatchSize + 5; ++i)
+        clamped.Dispatch(42, SeqMsg{42, sent_seq[42]++});
+    clamped.Close();
+    VerifyMockPool(clamped, 1, "clamped_", sent_seq, kBatchSize + 5);
 }
