@@ -9,7 +9,7 @@
 
 #include "utils/endian_utils.h"
 
-template<typename BuilderT>
+template <typename BuilderT>
 class SymbolDictWorker {
 public:
     SymbolDictWorker(int shard_idx, const std::string& filename_prefix)
@@ -20,18 +20,17 @@ public:
 
 protected:
     uint16_t ResolveSymbol(int64_t raw_symbol) {
-        std::string symbol = Int64ToTicker(raw_symbol);
-        auto it = symbols_to_ids_.find(symbol);
+        auto it = symbols_to_ids_.find(raw_symbol);
         if (it != symbols_to_ids_.end()) return it->second;
         if (ids_to_symbols_.size() >= std::numeric_limits<uint16_t>::max())
             throw std::runtime_error("symbol dictionary overflow");
         uint16_t id = static_cast<uint16_t>(ids_to_symbols_.size());
-        ids_to_symbols_.push_back(symbol);
-        symbols_to_ids_[symbol] = id;
+        ids_to_symbols_.push_back(Int64ToTicker(raw_symbol));
+        symbols_to_ids_.emplace(raw_symbol, id);
         return id;
     }
 
-    std::unordered_map<std::string, uint16_t> symbols_to_ids_;
+    std::unordered_map<int64_t, uint16_t> symbols_to_ids_;
     std::vector<std::string> ids_to_symbols_;
     BuilderT builder_;
 };

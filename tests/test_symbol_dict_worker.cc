@@ -1,4 +1,13 @@
 #include <gtest/gtest.h>
+
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
 #include "processors/tops_workers/symbol_dict_worker.h"
 
 struct StubBuilder {
@@ -116,4 +125,137 @@ TEST(SymbolDictWorkerTest, ThrowsOnUint16DictionaryOverflow) {
         EXPECT_STREQ(e.what(), "symbol dictionary overflow");
     }
     EXPECT_EQ(w.Symbols().size(), kMaxSymbols);
+
+    // Overflow must not mutate state: existing symbols still resolve and another distinct symbol still throws.
+    EXPECT_EQ(w.Resolve(make_sym(42)), 42);
+    EXPECT_THROW(w.Resolve(EncodeTicker("        ")), std::runtime_error);
+    EXPECT_THROW(w.Resolve(int64_t{0}), std::runtime_error);
+    EXPECT_THROW(w.Resolve(std::numeric_limits<int64_t>::min()), std::runtime_error);
+    EXPECT_EQ(w.Symbols().size(), kMaxSymbols);
+}
+
+namespace {
+
+int64_t EncodeBytes(std::array<uint8_t, 8> bytes) {
+    uint64_t raw = 0;
+    for (int i = 0; i < 8; ++i)
+        raw |= static_cast<uint64_t>(bytes[i]) << (8 * i);
+    return static_cast<int64_t>(raw);
+}
+
+class StringKeyedOracle {
+public:
+    uint16_t Resolve(int64_t raw_symbol) {
+        std::string symbol = Int64ToTicker(raw_symbol);
+        auto it = symbols_to_ids_.find(symbol);
+        if (it != symbols_to_ids_.end()) return it->second;
+        if (ids_to_symbols_.size() >= std::numeric_limits<uint16_t>::max())
+            throw std::runtime_error("symbol dictionary overflow");
+        uint16_t id = static_cast<uint16_t>(ids_to_symbols_.size());
+        ids_to_symbols_.push_back(symbol);
+        symbols_to_ids_[symbol] = id;
+        return id;
+    }
+
+    const std::vector<std::string>& Symbols() const { return ids_to_symbols_; }
+
+private:
+    std::unordered_map<std::string, uint16_t> symbols_to_ids_;
+    std::vector<std::string> ids_to_symbols_;
+};
+
+}  // namespace
+
+TEST(SymbolDictWorkerTest, TrailingVsEmbeddedAndLeadingSpacesAreDistinct) {
+    const std::vector<std::pair<int64_t, std::string>> cases = {
+        {EncodeTicker("        "), ""},         {EncodeTicker("A       "), "A"},
+        {EncodeTicker(" A      "), " A"},       {EncodeTicker("  A     "), "  A"},
+        {EncodeTicker("A B     "), "A B"},      {EncodeTicker("A  B    "), "A  B"},
+        {EncodeTicker(" A  B   "), " A  B"},    {EncodeTicker("A     B "), "A     B"},
+        {EncodeTicker("       A"), "       A"},
+    };
+
+    TestWorker worker;
+    std::unordered_set<uint16_t> seen_ids;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const uint16_t id = worker.Resolve(cases[i].first);
+        EXPECT_EQ(id, static_cast<uint16_t>(i));
+        EXPECT_TRUE(seen_ids.insert(id).second);
+        EXPECT_EQ(worker.Symbols()[id], cases[i].second);
+    }
+
+    // Re-resolving in reverse order returns the exact same IDs without adding entries.
+    for (size_t i = cases.size(); i-- > 0;) {
+        EXPECT_EQ(worker.Resolve(cases[i].first), static_cast<uint16_t>(i));
+    }
+    EXPECT_EQ(worker.Symbols().size(), cases.size());
+}
+
+TEST(SymbolDictWorkerTest, NulControlAndHighBitBytesPreserveInjectivity) {
+    const std::vector<std::pair<int64_t, std::string>> cases = {
+        {EncodeBytes({' ', ' ', ' ', ' ', ' ', ' ', ' ', ' '}), ""},
+        {EncodeBytes({0x00, ' ', ' ', ' ', ' ', ' ', ' ', ' '}), std::string(1, '\0')},
+        {EncodeBytes({0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}), std::string(8, '\0')},
+        {EncodeBytes({'A', 'A', 'P', 'L', ' ', ' ', ' ', ' '}), "AAPL"},
+        {EncodeBytes({'A', 'A', 'P', 'L', 0x00, ' ', ' ', ' '}), std::string("AAPL\0", 5)},
+        {EncodeBytes({'A', 'A', 'P', 'L', 0x00, 0x00, 0x00, 0x00}), std::string("AAPL\0\0\0\0", 8)},
+        {EncodeBytes({'A', 'A', 'P', 'L', ' ', ' ', ' ', 0x00}), std::string("AAPL   \0", 8)},
+        {EncodeBytes({' ', ' ', ' ', ' ', ' ', ' ', ' ', 0x00}), std::string("       \0", 8)},
+        {EncodeBytes({'A', '\t', ' ', ' ', ' ', ' ', ' ', ' '}), "A\t"},
+        {EncodeBytes({'A', '\n', ' ', ' ', ' ', ' ', ' ', ' '}), "A\n"},
+        {EncodeBytes({'A', '\r', ' ', ' ', ' ', ' ', ' ', ' '}), "A\r"},
+        {EncodeBytes({0x01, 0x1F, 0x7F, ' ', ' ', ' ', ' ', ' '}), std::string("\x01\x1F\x7F", 3)},
+        {EncodeBytes({0x01, ' ', ' ', ' ', ' ', ' ', ' ', 0x1F}), std::string("\x01      \x1F", 8)},
+        {EncodeBytes({'A', ' ', ' ', ' ', ' ', ' ', ' ', 0x80}), std::string("A      \x80", 8)},
+        {std::numeric_limits<int64_t>::min(), Int64ToTicker(std::numeric_limits<int64_t>::min())},
+        {std::numeric_limits<int64_t>::max(), Int64ToTicker(std::numeric_limits<int64_t>::max())},
+        {int64_t{-1}, std::string(8, '\xFF')},
+    };
+
+    TestWorker worker;
+    std::unordered_set<std::string> seen_tickers;
+    for (size_t i = 0; i < cases.size(); ++i) {
+        const auto& [raw, expected] = cases[i];
+        ASSERT_EQ(Int64ToTicker(raw), expected);
+        ASSERT_TRUE(seen_tickers.insert(expected).second) << "Duplicate expected ticker at index " << i;
+        EXPECT_EQ(worker.Resolve(raw), static_cast<uint16_t>(i));
+    }
+    EXPECT_EQ(worker.Symbols().size(), cases.size());
+
+    for (size_t i = 0; i < cases.size(); ++i) {
+        EXPECT_EQ(worker.Resolve(cases[i].first), static_cast<uint16_t>(i));
+        EXPECT_EQ(worker.Symbols()[i], cases[i].second);
+    }
+}
+
+TEST(SymbolDictWorkerTest, MatchesStringKeyedOracleAcrossMixedStream) {
+    const std::vector<int64_t> unique_inputs = {
+        EncodeTicker("AAPL    "),
+        EncodeTicker("BRK.B   "),
+        EncodeTicker("        "),
+        EncodeTicker("  AB    "),
+        EncodeTicker("A B     "),
+        EncodeTicker("A  B    "),
+        EncodeTicker("ABCDEFGH"),
+        EncodeBytes({'A', 'A', 'P', 'L', 0x00, ' ', ' ', ' '}),
+        EncodeBytes({'A', 'A', 'P', 'L', ' ', ' ', ' ', 0x00}),
+        EncodeBytes({0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00}),
+        EncodeBytes({'\t', 'X', '\n', ' ', ' ', ' ', ' ', ' '}),
+        EncodeBytes({0x7F, 0x80, 0xFF, ' ', ' ', ' ', ' ', ' '}),
+        int64_t{-1},
+        std::numeric_limits<int64_t>::min(),
+        std::numeric_limits<int64_t>::max(),
+    };
+
+    TestWorker worker;
+    StringKeyedOracle oracle;
+
+    // Interleave first-seen insertions with repeated lookups in varied orders.
+    for (int round = 0; round < 3; ++round) {
+        for (size_t i = 0; i < unique_inputs.size(); ++i) {
+            const int64_t raw = unique_inputs[(i * 7 + static_cast<size_t>(round) * 3) % unique_inputs.size()];
+            EXPECT_EQ(worker.Resolve(raw), oracle.Resolve(raw));
+        }
+    }
+    EXPECT_EQ(worker.Symbols(), oracle.Symbols());
 }
