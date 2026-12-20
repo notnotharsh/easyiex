@@ -40,11 +40,6 @@ private:
     WorkerPool<TradeBreakWorker, TradeBreakMsg> break_pool_;
     WorkerPool<OfficialPriceWorker, OfficialPriceMsg> official_pool_;
 
-    static std::string SetupOutputDir(const std::string& pcap_name, const std::string& output_root);
-    void WriteShardMap() const;
     void ProcessMessage(uint8_t message_type, std::span<const std::byte> packet, uint64_t seq_num);
     void ProcessQuoteUpdateMessage(std::span<const std::byte> packet);
-    void ProcessTradeReportMessage(std::span<const std::byte> packet);
-    void ProcessTradeBreakMessage(std::span<const std::byte> packet);
-    void ProcessOfficialPriceMessage(std::span<const std::byte> packet);
 };

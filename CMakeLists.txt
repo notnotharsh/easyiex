@@ -65,12 +65,14 @@ add_library(easyiex_lib STATIC
     include/utils/structures.h
     include/utils/worker_pool.h
     include/persistence/table_builder_base.h
+    include/processors/deep_processor.h
     include/processors/iex_tp_processor.h
     include/processors/tops_workers/symbol_dict_worker.h
     include/processors/tops_workers/quote_update_worker.h
     include/processors/tops_workers/trade_report_worker.h
     include/processors/tops_workers/trade_break_worker.h
     include/processors/tops_workers/official_price_worker.h
+    src/processors/deep_processor.cc
     src/processors/tops_processor.cc
     src/utils/endian_utils.cc
     src/utils/time_utils.cc
@@ -104,6 +106,7 @@ if(EASYIEX_BUILD_TESTS)
 
     add_executable(easyiex_tests
         tests/test_cli_e2e.cc
+        tests/test_deep_processor.cc
         tests/test_endian_utils.cc
         tests/test_iex_tp_processor.cc
         tests/test_pcap_processor.cc

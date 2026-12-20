@@ -46,22 +46,32 @@ void AppendBlock(std::vector<uint8_t>& dst, const std::vector<uint8_t>& body) {
     dst.insert(dst.end(), body.begin(), body.end());
 }
 
-void WriteSamplePcap(const fs::path& path, uint64_t ts0, uint16_t protocol_id = 0x8003) {
+void WriteSamplePcap(const fs::path& path, uint64_t ts0, uint16_t protocol_id = 0x8003, bool deep_messages = false) {
     std::vector<uint8_t> payload;
     // System Event ('R': Start of Regular Market Hours)
     std::vector<uint8_t> sys = {0x53, 0x52};
     AppendLE<uint64_t>(sys, ts0);
     AppendBlock(payload, sys);
 
-    // Quote Update ('Q')
-    std::vector<uint8_t> quote = {0x51, 0x00};
-    AppendLE<uint64_t>(quote, ts0 + 100);
-    AppendSymbol(quote, "AAPL");
-    AppendLE<uint32_t>(quote, 200);
-    AppendLE<int64_t>(quote, 1502500);
-    AppendLE<int64_t>(quote, 1503500);
-    AppendLE<uint32_t>(quote, 300);
-    AppendBlock(payload, quote);
+    if (deep_messages) {
+        // Price Level Update Buy ('8')
+        std::vector<uint8_t> plu = {0x38, 0x01};
+        AppendLE<uint64_t>(plu, ts0 + 100);
+        AppendSymbol(plu, "AAPL");
+        AppendLE<uint32_t>(plu, 200);
+        AppendLE<int64_t>(plu, 1502500);
+        AppendBlock(payload, plu);
+    } else {
+        // Quote Update ('Q')
+        std::vector<uint8_t> quote = {0x51, 0x00};
+        AppendLE<uint64_t>(quote, ts0 + 100);
+        AppendSymbol(quote, "AAPL");
+        AppendLE<uint32_t>(quote, 200);
+        AppendLE<int64_t>(quote, 1502500);
+        AppendLE<int64_t>(quote, 1503500);
+        AppendLE<uint32_t>(quote, 300);
+        AppendBlock(payload, quote);
+    }
 
     // Trade Report ('T') and Trade Break ('B')
     for (auto [type, flags, offset] :
@@ -352,18 +362,39 @@ TEST(CliE2ETest, FeedFlagOverridesAutoDetectionAndValidatesProtocolId) {
         EXPECT_EQ(quotes->num_rows(), 1);
     }
 
-    // Auto-detecting DEEP (0x8004) and explicit --feed deep both dispatch to DEEP path.
+    // Auto-detecting DEEP (0x8004) and explicit --feed deep both run DeepProcessor.
     const fs::path deep_pcap = tmp.path / "deep_sample.pcap";
-    WriteSamplePcap(deep_pcap, kTs0, 0x8004);
-    for (const auto& args : std::vector<std::vector<std::string>>{
-             {deep_pcap.string()},
-             {"--feed", "deep", legacy_pcap.string()},
-             {"--feed=deep", legacy_pcap.string()},
+    WriteSamplePcap(deep_pcap, kTs0, 0x8004, /*deep_messages=*/true);
+    for (const auto& [args, stem, expect_empty_stdout] :
+         std::vector<std::tuple<std::vector<std::string>, std::string, bool>>{
+             {{deep_pcap.string()}, "deep_sample", true},
+             {{"--feed", "deep", legacy_pcap.string()}, "legacy_tops", false},
+             {{"--feed=deep", legacy_pcap.string()}, "legacy_tops", false},
          }) {
+        fs::remove_all(tmp.path / "output");
         const ProcessResult res = RunMain(args, tmp.path);
-        ASSERT_TRUE(res.exited);
-        EXPECT_EQ(res.exit_code, 1);
-        EXPECT_NE(res.stderr_output.find("DEEP"), std::string::npos) << res.stderr_output;
+        ASSERT_TRUE(res.exited) << "terminated by signal " << res.term_signal;
+        EXPECT_EQ(res.exit_code, 0) << "stderr: " << res.stderr_output;
+        EXPECT_TRUE(res.stderr_output.empty()) << res.stderr_output;
+        if (expect_empty_stdout) {
+            EXPECT_TRUE(res.stdout_output.empty()) << res.stdout_output;
+        }
+        const fs::path out_dir = tmp.path / "output" / stem;
+        EXPECT_FALSE(fs::exists(out_dir / "quotes"));
+        const auto trades = ReadSingleShard(out_dir / "trades");
+        ASSERT_NE(trades, nullptr);
+        ASSERT_EQ(trades->num_rows(), 1);
+        test_helpers::ExpectTradeRow(*trades, 0, kTs0 + 200, "MSFT", 100, 3105000, 777, 0x80, 1);
+
+        const auto breaks = ReadSingleShard(out_dir / "breaks");
+        ASSERT_NE(breaks, nullptr);
+        ASSERT_EQ(breaks->num_rows(), 1);
+        test_helpers::ExpectTradeRow(*breaks, 0, kTs0 + 300, "MSFT", 100, 3105000, 777, 0x00, 1);
+
+        const auto official = ReadSingleShard(out_dir / "official_prices");
+        ASSERT_NE(official, nullptr);
+        ASSERT_EQ(official->num_rows(), 1);
+        test_helpers::ExpectOfficialRow(*official, 0, kTs0 + 400, "AAPL", 0x51, 1500000, 1);
     }
 
     // Empty PCAP fails auto-detection cleanly.

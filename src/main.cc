@@ -5,6 +5,7 @@
 #include <string>
 #include <string_view>
 
+#include "processors/deep_processor.h"
 #include "processors/iex_tp_processor.h"
 #include "processors/tops_processor.h"
 
@@ -64,7 +65,8 @@ int main(int argc, char* argv[]) {
             TopsProcessor tops_processor{*pcap_path};
             tops_processor.InitialPass();
         } else {
-            throw std::runtime_error("DEEP feed is not implemented yet");
+            DeepProcessor deep_processor{*pcap_path};
+            deep_processor.InitialPass();
         }
     } catch (const std::exception& e) {
         std::cerr << prog << ": error: " << e.what() << '\n';

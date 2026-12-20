@@ -2,9 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <format>
+#include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <optional>
+#include <ostream>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -14,6 +18,7 @@
 
 #include "processors/pcap_processor.h"
 #include "utils/endian_utils.h"
+#include "utils/structures.h"
 
 enum class MarketSession : uint8_t { PreMarket = 0, Regular = 1, PostMarket = 2 };
 enum class IexFeed : uint8_t { Tops, Deep };
@@ -64,6 +69,60 @@ inline IexFeed DetectIexFeed(const std::string& pcap_name) {
     throw std::runtime_error(std::format("unsupported IEX-TP protocol_id: {:#06x}", *protocol_id));
 }
 
+inline std::string EscapeJsonString(std::string_view input) {
+    static constexpr char kHex[] = "0123456789abcdef";
+    static constexpr std::string_view kEscSrc = "\"\\\b\f\n\r\t";
+    static constexpr std::string_view kEscDst = "\"\\bfnrt";
+    std::string out;
+    out.reserve(input.size());
+    for (char ch : input) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (const size_t idx = kEscSrc.find(ch); idx != std::string_view::npos) {
+            out.push_back('\\');
+            out.push_back(kEscDst[idx]);
+        } else if (c < 0x20 || c >= 0x7f) {
+            out += "\\u00";
+            out.push_back(kHex[(c >> 4) & 0x0F]);
+            out.push_back(kHex[c & 0x0F]);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+template <typename PoolT>
+struct ShardMapTable {
+    std::string_view name;
+    const PoolT& pool;
+};
+
+template <typename PoolT>
+ShardMapTable(std::string_view, const PoolT&) -> ShardMapTable<PoolT>;
+
+template <typename... Pools>
+void WriteShardMapFile(const std::string& output_dir, ShardMapTable<Pools>... tables) {
+    const std::string path = output_dir + "/shard_map.json";
+    std::ofstream f(path);
+    f << "{";
+    bool first_table = true;
+    auto write_table = [&](const auto& table) {
+        f << (first_table ? "\n" : ",\n") << "  \"" << table.name << "\": {";
+        bool first_sym = true;
+        table.pool.ForEachWorker([&](int shard, const auto& worker) {
+            for (const auto& sym : worker.Symbols()) {
+                f << (first_sym ? "\n" : ",\n") << "    \"" << EscapeJsonString(sym) << "\": " << shard;
+                first_sym = false;
+            }
+        });
+        f << "\n  }";
+        first_table = false;
+    };
+    (write_table(tables), ...);
+    f << "\n}\n";
+    if (!f) throw std::runtime_error("failed to write shard map: " + path);
+}
+
 template <typename Derived>
 class IexTpProcessor : public PcapProcessor<Derived> {
 public:
@@ -98,6 +157,50 @@ public:
     uint8_t SessionCode() const noexcept { return static_cast<uint8_t>(session_); }
 
 protected:
+    static std::string SetupOutputDirs(const std::string& pcap_name, const std::string& output_root,
+                                       std::initializer_list<std::string_view> subdirs) {
+        namespace fs = std::filesystem;
+        const fs::path out = fs::path(output_root) / fs::path(pcap_name).stem();
+        for (std::string_view sub : subdirs) {
+            fs::create_directories(out / sub);
+        }
+        return out.string();
+    }
+
+    template <typename MsgT, typename PoolT>
+    void DispatchTradeMessage(PoolT& pool, std::span<const std::byte> packet) {
+        if (packet.size() < kMinTradeMessageLength) {
+            RecordTruncatedMessage();
+            return;
+        }
+        const int64_t raw_symbol = ReadLittleEndian<int64_t>(packet, 12);
+        pool.Dispatch(raw_symbol, MsgT{
+                                      .timestamp = ReadLittleEndian<uint64_t>(packet, 4),
+                                      .raw_symbol = raw_symbol,
+                                      .size = ReadLittleEndian<uint32_t>(packet, 20),
+                                      .price = ReadLittleEndian<int64_t>(packet, 24),
+                                      .trade_id = ReadLittleEndian<int64_t>(packet, 32),
+                                      .sale_condition_flags = ReadLittleEndian<uint8_t>(packet, 3),
+                                      .session = SessionCode(),
+                                  });
+    }
+
+    template <typename PoolT>
+    void DispatchOfficialPrice(PoolT& pool, std::span<const std::byte> packet) {
+        if (packet.size() < kMinOfficialPriceLength) {
+            RecordTruncatedMessage();
+            return;
+        }
+        const int64_t raw_symbol = ReadLittleEndian<int64_t>(packet, 12);
+        pool.Dispatch(raw_symbol, OfficialPriceMsg{
+                                      .timestamp = ReadLittleEndian<uint64_t>(packet, 4),
+                                      .raw_symbol = raw_symbol,
+                                      .price_type = ReadLittleEndian<uint8_t>(packet, 3),
+                                      .price = ReadLittleEndian<int64_t>(packet, 20),
+                                      .session = SessionCode(),
+                                  });
+    }
+
     void RecordTruncatedMessage() noexcept { ++truncated_message_count_; }
     void RecordUnknownMessageType(uint8_t message_type) { ++unknown_type_counts_[message_type]; }
 
