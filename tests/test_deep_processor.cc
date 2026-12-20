@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <span>
 #include <sstream>
 #include <string>
@@ -15,6 +16,7 @@
 
 #include "processors/deep_processor.h"
 #include "test_parquet_helpers.h"
+#include "utils/endian_utils.h"
 
 namespace {
 
@@ -175,6 +177,8 @@ TEST(DeepProcessorTest, ParsesDeepPcapWithSessionsTradesBreaksOfficialPricesAndS
     WriteDeepPcap(pcap_path, blocks);
 
     DeepProcessor proc(pcap_path.string(), out_root.string());
+    std::vector<PriceLevelUpdateMsg> decoded_updates;
+    proc.SetPriceLevelHandler([&](const PriceLevelUpdateMsg& msg) { decoded_updates.push_back(msg); });
     ::testing::internal::CaptureStdout();
     ASSERT_NO_THROW(proc.InitialPass());
     EXPECT_TRUE(::testing::internal::GetCapturedStdout().empty());
@@ -183,6 +187,26 @@ TEST(DeepProcessorTest, ParsesDeepPcapWithSessionsTradesBreaksOfficialPricesAndS
     EXPECT_EQ(proc.Session(), MarketSession::PostMarket);
     EXPECT_EQ(proc.TruncatedMessageCount(), 0u);
     EXPECT_EQ(proc.DroppedPacketCount(), 0u);
+    EXPECT_EQ(proc.PriceLevelUpdateCount(), 2u);
+    ASSERT_EQ(decoded_updates.size(), 2u);
+
+    EXPECT_EQ(decoded_updates[0].seq_num, 4u);
+    EXPECT_EQ(decoded_updates[0].timestamp, kTs0 + 30);
+    EXPECT_EQ(Int64ToTicker(decoded_updates[0].raw_symbol), "AAPL");
+    EXPECT_EQ(decoded_updates[0].size, 200u);
+    EXPECT_EQ(decoded_updates[0].price, 1502500);
+    EXPECT_EQ(decoded_updates[0].side, BookSide::Buy);
+    EXPECT_EQ(decoded_updates[0].event_flags, 0x01u);
+    EXPECT_EQ(decoded_updates[0].session, kSessionRegular);
+
+    EXPECT_EQ(decoded_updates[1].seq_num, 5u);
+    EXPECT_EQ(decoded_updates[1].timestamp, kTs0 + 40);
+    EXPECT_EQ(Int64ToTicker(decoded_updates[1].raw_symbol), "AAPL");
+    EXPECT_EQ(decoded_updates[1].size, 300u);
+    EXPECT_EQ(decoded_updates[1].price, 1503500);
+    EXPECT_EQ(decoded_updates[1].side, BookSide::Sell);
+    EXPECT_EQ(decoded_updates[1].event_flags, 0x01u);
+    EXPECT_EQ(decoded_updates[1].session, kSessionRegular);
 
     const fs::path out_dir = out_root / "deep_sample";
     EXPECT_FALSE(fs::exists(out_dir / "quotes"));
@@ -227,7 +251,7 @@ TEST(DeepProcessorTest, ParsesDeepPcapWithSessionsTradesBreaksOfficialPricesAndS
     EXPECT_NE(shard_map.find("\"AAPL\""), std::string::npos) << shard_map;
 }
 
-TEST(DeepProcessorTest, SkipsKnownDeepAdminAndPriceLevelTypesWithoutUnknownCounts) {
+TEST(DeepProcessorTest, SkipsKnownDeepAdminTypesAndDecodesPriceLevelsWithoutUnknownCounts) {
     test_helpers::TempDir tmp("deep_skipped");
     DeepProcessor proc("deep_skipped.pcap", tmp.path.string());
 
@@ -239,11 +263,70 @@ TEST(DeepProcessorTest, SkipsKnownDeepAdminAndPriceLevelTypesWithoutUnknownCount
     proc.WriteToParquet();
     EXPECT_TRUE(::testing::internal::GetCapturedStdout().empty());
     EXPECT_EQ(proc.SeqNum(), 9u);
+    EXPECT_EQ(proc.PriceLevelUpdateCount(), 2u);
     EXPECT_EQ(proc.TruncatedMessageCount(), 0u);
 
     const fs::path out_dir = tmp.path / "deep_skipped";
     for (const char* subdir : {"trades", "breaks", "official_prices"}) {
         EXPECT_TRUE(ListParquetFiles(out_dir / subdir).empty()) << subdir;
+    }
+}
+
+TEST(DeepProcessorTest, DecodePriceLevelUpdateDecodesBuyAndSellFields) {
+    const auto buy_blk = MakePriceLevelBlock('8', 0x00, 1507209000123456789ULL, "BRK.B", 1250, 4125000);
+    const auto buy = DeepProcessor::DecodePriceLevelUpdate(AsBytes(buy_blk), 77, kSessionRegular);
+    ASSERT_TRUE(buy.has_value());
+    EXPECT_EQ(buy->seq_num, 77u);
+    EXPECT_EQ(buy->timestamp, 1507209000123456789ULL);
+    EXPECT_EQ(Int64ToTicker(buy->raw_symbol), "BRK.B");
+    EXPECT_EQ(buy->size, 1250u);
+    EXPECT_EQ(buy->price, 4125000);
+    EXPECT_EQ(buy->side, BookSide::Buy);
+    EXPECT_EQ(buy->event_flags, 0x00u);
+    EXPECT_EQ(buy->session, kSessionRegular);
+
+    const auto sell_delete_blk = MakePriceLevelBlock('5', 0x01, 1507209000999999999ULL, "ABCDEFGH", 0, -50000);
+    const auto sell = DeepProcessor::DecodePriceLevelUpdate(AsBytes(sell_delete_blk), 78, kSessionPostMarket);
+    ASSERT_TRUE(sell.has_value());
+    EXPECT_EQ(sell->seq_num, 78u);
+    EXPECT_EQ(sell->timestamp, 1507209000999999999ULL);
+    EXPECT_EQ(Int64ToTicker(sell->raw_symbol), "ABCDEFGH");
+    EXPECT_EQ(sell->size, 0u);
+    EXPECT_EQ(sell->price, -50000);
+    EXPECT_EQ(sell->side, BookSide::Sell);
+    EXPECT_EQ(sell->event_flags, 0x01u);
+    EXPECT_EQ(sell->session, kSessionPostMarket);
+
+    auto extremes_blk = MakePriceLevelBlock('8', 0xFF, std::numeric_limits<uint64_t>::max(), "Z",
+                                            std::numeric_limits<uint32_t>::max(), std::numeric_limits<int64_t>::min());
+    extremes_blk.resize(extremes_blk.size() + 6, 0xAA);
+    const auto extremes = DeepProcessor::DecodePriceLevelUpdate(AsBytes(extremes_blk), 99, kSessionPreMarket);
+    ASSERT_TRUE(extremes.has_value());
+    EXPECT_EQ(extremes->seq_num, 99u);
+    EXPECT_EQ(extremes->timestamp, std::numeric_limits<uint64_t>::max());
+    EXPECT_EQ(Int64ToTicker(extremes->raw_symbol), "Z");
+    EXPECT_EQ(extremes->size, std::numeric_limits<uint32_t>::max());
+    EXPECT_EQ(extremes->price, std::numeric_limits<int64_t>::min());
+    EXPECT_EQ(extremes->side, BookSide::Buy);
+    EXPECT_EQ(extremes->event_flags, 0xFFu);
+    EXPECT_EQ(extremes->session, kSessionPreMarket);
+}
+
+TEST(DeepProcessorTest, DecodePriceLevelUpdateRejectsTruncatedAndWrongTypes) {
+    for (uint8_t side_type : std::array<uint8_t, 2>{'8', '5'}) {
+        for (size_t len = 0; len < DeepProcessor::kMinPriceLevelUpdateLength; ++len) {
+            std::vector<uint8_t> buf(len, 0x00);
+            if (len >= 3) buf[2] = side_type;
+            EXPECT_FALSE(DeepProcessor::DecodePriceLevelUpdate(AsBytes(buf), 1, kSessionPreMarket).has_value())
+                << "side_type=" << static_cast<int>(side_type) << " len=" << len;
+        }
+    }
+
+    for (uint8_t wrong_type : std::array<uint8_t, 8>{'Q', 'T', 'B', 'X', 'S', 'D', 0x00, 0xFF}) {
+        const auto blk = MakeGenericBlock(wrong_type, 30);
+        ASSERT_EQ(blk.size(), DeepProcessor::kMinPriceLevelUpdateLength);
+        EXPECT_FALSE(DeepProcessor::DecodePriceLevelUpdate(AsBytes(blk), 1, kSessionRegular).has_value())
+            << "wrong_type=" << static_cast<int>(wrong_type);
     }
 }
 
@@ -284,8 +367,10 @@ TEST(DeepProcessorTest, HandlesTruncatedAndGrownMessagesSafely) {
         ++expected_truncated;
     }
 
-    for (auto [type, min_len] : std::array<std::pair<uint8_t, size_t>, 4>{
+    for (auto [type, min_len] : std::array<std::pair<uint8_t, size_t>, 6>{
              {{'S', DeepProcessor::kMinSystemEventLength},
+              {'8', DeepProcessor::kMinPriceLevelUpdateLength},
+              {'5', DeepProcessor::kMinPriceLevelUpdateLength},
               {'T', DeepProcessor::kMinTradeMessageLength},
               {'B', DeepProcessor::kMinTradeMessageLength},
               {'X', DeepProcessor::kMinOfficialPriceLength}},
@@ -296,8 +381,15 @@ TEST(DeepProcessorTest, HandlesTruncatedAndGrownMessagesSafely) {
         }
     }
 
+    std::vector<PriceLevelUpdateMsg> decoded_updates;
+    proc.SetPriceLevelHandler([&](const PriceLevelUpdateMsg& msg) { decoded_updates.push_back(msg); });
+
     // Exact minimum and grown messages must be accepted after truncated inputs.
     proc.ProcessPacket(AsBytes(MakeSystemEventBlock('R', 500)));
+    proc.ProcessPacket(AsBytes(MakePriceLevelBlock('8', 0x00, 900, "MSFT", 500, 3102000)));
+    auto grown_sell = MakePriceLevelBlock('5', 0x01, 950, "MSFT", 0, 3103000);
+    grown_sell.resize(grown_sell.size() + 6, 0xCC);
+    proc.ProcessPacket(AsBytes(grown_sell));
     auto grown_trade = MakeTradeBlock('T', 0x80, 1000, "MSFT", 75, 3102500, 42);
     grown_trade.resize(grown_trade.size() + 8, 0xEE);
     proc.ProcessPacket(AsBytes(grown_trade));
@@ -311,6 +403,20 @@ TEST(DeepProcessorTest, HandlesTruncatedAndGrownMessagesSafely) {
     const std::string output = ::testing::internal::GetCapturedStdout();
 
     EXPECT_EQ(proc.TruncatedMessageCount(), expected_truncated);
+    EXPECT_EQ(proc.PriceLevelUpdateCount(), 2u);
+    ASSERT_EQ(decoded_updates.size(), 2u);
+    EXPECT_EQ(decoded_updates[0].side, BookSide::Buy);
+    EXPECT_EQ(decoded_updates[0].timestamp, 900u);
+    EXPECT_EQ(decoded_updates[0].size, 500u);
+    EXPECT_EQ(decoded_updates[0].price, 3102000);
+    EXPECT_EQ(decoded_updates[0].event_flags, 0x00u);
+    EXPECT_EQ(decoded_updates[0].session, kSessionRegular);
+    EXPECT_EQ(decoded_updates[1].side, BookSide::Sell);
+    EXPECT_EQ(decoded_updates[1].timestamp, 950u);
+    EXPECT_EQ(decoded_updates[1].size, 0u);
+    EXPECT_EQ(decoded_updates[1].price, 3103000);
+    EXPECT_EQ(decoded_updates[1].event_flags, 0x01u);
+    EXPECT_EQ(decoded_updates[1].session, kSessionRegular);
     EXPECT_NE(output.find("skipped truncated messages: " + std::to_string(expected_truncated)), std::string::npos)
         << output;
 

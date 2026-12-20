@@ -1,8 +1,11 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <span>
 #include <string>
+#include <utility>
 
 #include "processors/iex_tp_processor.h"
 #include "processors/tops_workers/official_price_worker.h"
@@ -12,8 +15,17 @@
 
 class DeepProcessor : public IexTpProcessor<DeepProcessor> {
 public:
+    static constexpr size_t kMinPriceLevelUpdateLength = 32;
+    using PriceLevelHandler = std::function<void(const PriceLevelUpdateMsg&)>;
+
     explicit DeepProcessor(std::string pcap_name, std::string output_root = "output");
     void WriteToParquet();
+
+    static std::optional<PriceLevelUpdateMsg> DecodePriceLevelUpdate(std::span<const std::byte> packet,
+                                                                     uint64_t seq_num, uint8_t session) noexcept;
+
+    void SetPriceLevelHandler(PriceLevelHandler handler) { price_level_handler_ = std::move(handler); }
+    uint64_t PriceLevelUpdateCount() const noexcept { return price_level_update_count_; }
 
 private:
     friend class IexTpProcessor<DeepProcessor>;
@@ -37,6 +49,9 @@ private:
     WorkerPool<TradeReportWorker, TradeReportMsg> trade_pool_;
     WorkerPool<TradeBreakWorker, TradeBreakMsg> break_pool_;
     WorkerPool<OfficialPriceWorker, OfficialPriceMsg> official_pool_;
+    PriceLevelHandler price_level_handler_;
+    uint64_t price_level_update_count_ = 0;
 
     void ProcessMessage(uint8_t message_type, std::span<const std::byte> packet, uint64_t seq_num);
+    void ProcessPriceLevelUpdate(std::span<const std::byte> packet, uint64_t seq_num);
 };

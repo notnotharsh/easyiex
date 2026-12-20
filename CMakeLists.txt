@@ -106,6 +106,7 @@ if(EASYIEX_BUILD_TESTS)
 
     add_executable(easyiex_tests
         tests/test_cli_e2e.cc
+        tests/test_deep_fuzz_corpus.cc
         tests/test_deep_processor.cc
         tests/test_endian_utils.cc
         tests/test_iex_tp_processor.cc
@@ -192,4 +193,9 @@ if(EASYIEX_BUILD_FUZZERS)
     target_link_libraries(fuzz_tops_packet PRIVATE easyiex_lib easyiex_warnings)
     target_compile_options(fuzz_tops_packet PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
     target_link_options(fuzz_tops_packet PRIVATE ${EASYIEX_FUZZ_LINK_OPTIONS})
+
+    add_executable(fuzz_deep_packet tests/fuzz/fuzz_deep_packet.cc)
+    target_link_libraries(fuzz_deep_packet PRIVATE easyiex_lib easyiex_warnings)
+    target_compile_options(fuzz_deep_packet PRIVATE -fsanitize=fuzzer,address,undefined -fno-omit-frame-pointer)
+    target_link_options(fuzz_deep_packet PRIVATE ${EASYIEX_FUZZ_LINK_OPTIONS})
 endif()
