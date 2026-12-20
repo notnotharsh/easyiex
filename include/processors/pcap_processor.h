@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <ios>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -14,8 +15,7 @@
 #include "utils/endian_utils.h"
 #include "utils/time_utils.h"
 
-template <typename Derived>
-class PcapProcessor {
+class PcapProcessorBase {
 public:
     static constexpr size_t kEthHeaderLength = 14;
     static constexpr size_t kMinIpHeaderLength = 20;
@@ -36,6 +36,70 @@ public:
         uint64_t timestamp;
     };
 
+    struct ParsedFrame {
+        MessageInfo info;
+        std::span<const std::byte> payload;
+    };
+
+    static MessageInfo ParseHeader(std::span<const std::byte> packet) {
+        if (packet.size() < kIexHeaderLength) {
+            throw std::out_of_range("IEX-TP header truncated");
+        }
+        return MessageInfo{
+            .version = ReadLittleEndian<uint8_t>(packet, 0),
+            .reserved = ReadLittleEndian<uint8_t>(packet, 1),
+            .message_protocol_id = ReadLittleEndian<uint16_t>(packet, 2),
+            .channel_id = ReadLittleEndian<uint32_t>(packet, 4),
+            .session_id = ReadLittleEndian<uint32_t>(packet, 8),
+            .payload_length = ReadLittleEndian<uint16_t>(packet, 12),
+            .message_count = ReadLittleEndian<uint16_t>(packet, 14),
+            .stream_offset = ReadLittleEndian<uint64_t>(packet, 16),
+            .first_message_sequence_number = ReadLittleEndian<uint64_t>(packet, 24),
+            .timestamp = ReadLittleEndian<uint64_t>(packet, 32),
+        };
+    }
+
+    static std::optional<ParsedFrame> ParseFrame(std::span<const std::byte> data) {
+        if (data.size() < kEthHeaderLength + kMinIpHeaderLength) return std::nullopt;
+
+        const uint8_t first_ip_byte = std::to_integer<uint8_t>(data[kEthHeaderLength]);
+        const size_t ip_header_length = static_cast<size_t>(first_ip_byte & 0x0Fu) * 4;
+        if ((first_ip_byte >> 4) != 4 || ip_header_length < kMinIpHeaderLength ||
+            ip_header_length > data.size() - kEthHeaderLength)
+            return std::nullopt;
+
+        const size_t transport_offset = kEthHeaderLength + ip_header_length;
+        const uint8_t transport_protocol = std::to_integer<uint8_t>(data[kEthHeaderLength + 9]);
+        size_t transport_header_length = 0;
+
+        if (transport_protocol == 6) {
+            if (kMinTcpHeaderLength > data.size() - transport_offset) return std::nullopt;
+            const uint8_t tcp_offset_byte = std::to_integer<uint8_t>(data[transport_offset + 12]);
+            transport_header_length = static_cast<size_t>(tcp_offset_byte >> 4) * 4;
+            if (transport_header_length < kMinTcpHeaderLength ||
+                transport_header_length > data.size() - transport_offset)
+                return std::nullopt;
+        } else if (transport_protocol == 17) {
+            transport_header_length = kUdpHeaderLength;
+            if (transport_header_length > data.size() - transport_offset) return std::nullopt;
+        } else {
+            return std::nullopt;
+        }
+
+        const size_t iex_offset = transport_offset + transport_header_length;
+        if (kIexHeaderLength > data.size() - iex_offset) return std::nullopt;
+
+        const MessageInfo info = ParseHeader(data.subspan(iex_offset, kIexHeaderLength));
+        const size_t payload_offset = iex_offset + kIexHeaderLength;
+        if (info.payload_length > data.size() - payload_offset) return std::nullopt;
+
+        return ParsedFrame{info, data.subspan(payload_offset, info.payload_length)};
+    }
+};
+
+template <typename Derived>
+class PcapProcessor : public PcapProcessorBase {
+public:
     explicit PcapProcessor(std::string pcap_name) : pcap_name_(std::move(pcap_name)) {}
 
     uint64_t DroppedPacketCount() const noexcept { return dropped_packet_count_; }
@@ -60,43 +124,15 @@ public:
     }
 
     void ProcessFrame(std::span<const std::byte> data) {
-        auto drop = [&] { ++dropped_packet_count_; };
-        if (data.size() < kEthHeaderLength + kMinIpHeaderLength) return drop();
-
-        const uint8_t first_ip_byte = std::to_integer<uint8_t>(data[kEthHeaderLength]);
-        const size_t ip_header_length = static_cast<size_t>(first_ip_byte & 0x0Fu) * 4;
-        if ((first_ip_byte >> 4) != 4 || ip_header_length < kMinIpHeaderLength ||
-            ip_header_length > data.size() - kEthHeaderLength)
-            return drop();
-
-        const size_t transport_offset = kEthHeaderLength + ip_header_length;
-        const uint8_t transport_protocol = std::to_integer<uint8_t>(data[kEthHeaderLength + 9]);
-        size_t transport_header_length = 0;
-
-        if (transport_protocol == 6) {
-            if (kMinTcpHeaderLength > data.size() - transport_offset) return drop();
-            const uint8_t tcp_offset_byte = std::to_integer<uint8_t>(data[transport_offset + 12]);
-            transport_header_length = static_cast<size_t>(tcp_offset_byte >> 4) * 4;
-            if (transport_header_length < kMinTcpHeaderLength ||
-                transport_header_length > data.size() - transport_offset)
-                return drop();
-        } else if (transport_protocol == 17) {
-            transport_header_length = kUdpHeaderLength;
-            if (transport_header_length > data.size() - transport_offset) return drop();
-        } else {
-            return drop();
+        const auto frame = ParseFrame(data);
+        if (!frame) {
+            ++dropped_packet_count_;
+            return;
         }
 
-        const size_t iex_offset = transport_offset + transport_header_length;
-        if (kIexHeaderLength > data.size() - iex_offset) return drop();
-
-        const MessageInfo info = ProcessHeader(data.subspan(iex_offset, kIexHeaderLength));
-        const size_t payload_offset = iex_offset + kIexHeaderLength;
-        if (info.payload_length > data.size() - payload_offset) return drop();
-
-        const std::span<const std::byte> payload = data.subspan(payload_offset, info.payload_length);
+        const std::span<const std::byte> payload = frame->payload;
         size_t offset = 0;
-        for (size_t block_idx = 0; block_idx < info.message_count && payload.size() - offset >= 2; ++block_idx) {
+        for (size_t block_idx = 0; block_idx < frame->info.message_count && payload.size() - offset >= 2; ++block_idx) {
             const uint16_t message_length = ReadLittleEndian<uint16_t>(payload.subspan(offset, 2));
             const size_t block_len = size_t{2} + message_length;
             if (message_length == 0 || block_len > payload.size() - offset) break;
@@ -105,23 +141,7 @@ public:
         }
     }
 
-    MessageInfo ProcessHeader(std::span<const std::byte> packet) const {
-        if (packet.size() < kIexHeaderLength) {
-            throw std::out_of_range("IEX-TP header truncated");
-        }
-        MessageInfo info;
-        info.version = ReadLittleEndian<uint8_t>(packet, 0);
-        info.reserved = ReadLittleEndian<uint8_t>(packet, 1);
-        info.message_protocol_id = ReadLittleEndian<uint16_t>(packet, 2);
-        info.channel_id = ReadLittleEndian<uint32_t>(packet, 4);
-        info.session_id = ReadLittleEndian<uint32_t>(packet, 8);
-        info.payload_length = ReadLittleEndian<uint16_t>(packet, 12);
-        info.message_count = ReadLittleEndian<uint16_t>(packet, 14);
-        info.stream_offset = ReadLittleEndian<uint64_t>(packet, 16);
-        info.first_message_sequence_number = ReadLittleEndian<uint64_t>(packet, 24);
-        info.timestamp = ReadLittleEndian<uint64_t>(packet, 32);
-        return info;
-    }
+    MessageInfo ProcessHeader(std::span<const std::byte> packet) const { return ParseHeader(packet); }
 
 private:
     std::string pcap_name_;

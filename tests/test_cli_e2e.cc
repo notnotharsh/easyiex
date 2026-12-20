@@ -46,7 +46,7 @@ void AppendBlock(std::vector<uint8_t>& dst, const std::vector<uint8_t>& body) {
     dst.insert(dst.end(), body.begin(), body.end());
 }
 
-void WriteSamplePcap(const fs::path& path, uint64_t ts0) {
+void WriteSamplePcap(const fs::path& path, uint64_t ts0, uint16_t protocol_id = 0x8003) {
     std::vector<uint8_t> payload;
     // System Event ('R': Start of Regular Market Hours)
     std::vector<uint8_t> sys = {0x53, 0x52};
@@ -87,7 +87,7 @@ void WriteSamplePcap(const fs::path& path, uint64_t ts0) {
     frame[23] = 17;    // UDP
     frame.push_back(1);
     frame.push_back(0);
-    AppendLE<uint16_t>(frame, 0x8003);
+    AppendLE<uint16_t>(frame, protocol_id);
     AppendLE<uint32_t>(frame, 1);
     AppendLE<uint32_t>(frame, 1);
     AppendLE<uint16_t>(frame, static_cast<uint16_t>(payload.size()));
@@ -253,7 +253,28 @@ TEST(CliE2ETest, HelpFlagsPrintUsageAndExitZero) {
         EXPECT_EQ(res.exit_code, 0) << flag;
         EXPECT_TRUE(res.stderr_output.empty()) << flag << ": " << res.stderr_output;
         EXPECT_NE(res.stdout_output.find("Usage:"), std::string::npos) << flag << ": " << res.stdout_output;
+        EXPECT_NE(res.stdout_output.find("--feed"), std::string::npos) << flag << ": " << res.stdout_output;
         EXPECT_NE(res.stdout_output.find(EASYIEX_MAIN_BIN), std::string::npos) << flag << ": " << res.stdout_output;
+    }
+}
+
+TEST(CliE2ETest, InvalidFeedArgsAndUnknownFlagsExitTwo) {
+    test_helpers::TempDir tmp("cli_e2e_bad_feed");
+    const std::vector<std::vector<std::string>> bad_invocations = {
+        {"--feed"},
+        {"--feed", "tops"},
+        {"--feed", "invalid", "a.pcap"},
+        {"--feed=TOPS", "a.pcap"},
+        {"--feed=", "a.pcap"},
+        {"--unknown", "a.pcap"},
+        {"a.pcap", "--feed"},
+    };
+    for (const auto& args : bad_invocations) {
+        const ProcessResult res = RunMain(args, tmp.path);
+        ASSERT_TRUE(res.exited) << "terminated by signal " << res.term_signal;
+        EXPECT_EQ(res.exit_code, 2);
+        EXPECT_TRUE(res.stdout_output.empty()) << res.stdout_output;
+        EXPECT_NE(res.stderr_output.find("Usage:"), std::string::npos) << res.stderr_output;
     }
 }
 
@@ -299,6 +320,69 @@ TEST(CliE2ETest, ValidSyntheticPcapGeneratesExpectedParquetOutputs) {
     ASSERT_NE(official, nullptr);
     ASSERT_EQ(official->num_rows(), 1);
     test_helpers::ExpectOfficialRow(*official, 0, kTs0 + 400, "AAPL", 0x51, 1500000, 1);
+}
+
+TEST(CliE2ETest, FeedFlagOverridesAutoDetectionAndValidatesProtocolId) {
+    test_helpers::TempDir tmp("cli_e2e_feed_flag");
+    constexpr uint64_t kTs0 = 1507209000000000000ULL;
+
+    const fs::path legacy_pcap = tmp.path / "legacy_tops.pcap";
+    WriteSamplePcap(legacy_pcap, kTs0, 0x8002);
+
+    // Without --feed, unsupported protocol_id 0x8002 fails with diagnostic.
+    {
+        const ProcessResult res = RunMain({legacy_pcap.string()}, tmp.path);
+        ASSERT_TRUE(res.exited);
+        EXPECT_EQ(res.exit_code, 1);
+        EXPECT_NE(res.stderr_output.find("0x8002"), std::string::npos) << res.stderr_output;
+    }
+
+    // With --feed tops (both space and '=' forms, before or after path), override succeeds.
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--feed", "tops", legacy_pcap.string()},
+             {"--feed=tops", legacy_pcap.string()},
+             {legacy_pcap.string(), "--feed", "tops"},
+         }) {
+        fs::remove_all(tmp.path / "output");
+        const ProcessResult res = RunMain(args, tmp.path);
+        ASSERT_TRUE(res.exited);
+        EXPECT_EQ(res.exit_code, 0) << "stderr: " << res.stderr_output;
+        const auto quotes = ReadSingleShard(tmp.path / "output" / "legacy_tops" / "quotes");
+        ASSERT_NE(quotes, nullptr);
+        EXPECT_EQ(quotes->num_rows(), 1);
+    }
+
+    // Auto-detecting DEEP (0x8004) and explicit --feed deep both dispatch to DEEP path.
+    const fs::path deep_pcap = tmp.path / "deep_sample.pcap";
+    WriteSamplePcap(deep_pcap, kTs0, 0x8004);
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {deep_pcap.string()},
+             {"--feed", "deep", legacy_pcap.string()},
+             {"--feed=deep", legacy_pcap.string()},
+         }) {
+        const ProcessResult res = RunMain(args, tmp.path);
+        ASSERT_TRUE(res.exited);
+        EXPECT_EQ(res.exit_code, 1);
+        EXPECT_NE(res.stderr_output.find("DEEP"), std::string::npos) << res.stderr_output;
+    }
+
+    // Empty PCAP fails auto-detection cleanly.
+    const fs::path empty_pcap = tmp.path / "empty.pcap";
+    std::vector<uint8_t> empty_hdr;
+    AppendLE<uint32_t>(empty_hdr, 0xa1b2c3d4u);
+    AppendLE<uint16_t>(empty_hdr, 2);
+    AppendLE<uint16_t>(empty_hdr, 4);
+    AppendLE<uint32_t>(empty_hdr, 0);
+    AppendLE<uint32_t>(empty_hdr, 0);
+    AppendLE<uint32_t>(empty_hdr, 65535);
+    AppendLE<uint32_t>(empty_hdr, 1);
+    std::ofstream(empty_pcap, std::ios::binary)
+        .write(reinterpret_cast<const char*>(empty_hdr.data()), static_cast<std::streamsize>(empty_hdr.size()));
+
+    const ProcessResult empty_res = RunMain({empty_pcap.string()}, tmp.path);
+    ASSERT_TRUE(empty_res.exited);
+    EXPECT_EQ(empty_res.exit_code, 1);
+    EXPECT_NE(empty_res.stderr_output.find("error:"), std::string::npos) << empty_res.stderr_output;
 }
 
 }  // namespace

@@ -2,9 +2,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <format>
 #include <iostream>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -12,6 +16,53 @@
 #include "utils/endian_utils.h"
 
 enum class MarketSession : uint8_t { PreMarket = 0, Regular = 1, PostMarket = 2 };
+enum class IexFeed : uint8_t { Tops, Deep };
+
+inline constexpr uint16_t kTopsProtocolId = 0x8003;
+inline constexpr uint16_t kDeepProtocolId = 0x8004;
+
+inline std::optional<IexFeed> FeedFromProtocolId(uint16_t protocol_id) noexcept {
+    if (protocol_id == kTopsProtocolId) return IexFeed::Tops;
+    if (protocol_id == kDeepProtocolId) return IexFeed::Deep;
+    return std::nullopt;
+}
+
+inline std::optional<IexFeed> ParseIexFeed(std::string_view feed) noexcept {
+    if (feed == "tops") return IexFeed::Tops;
+    if (feed == "deep") return IexFeed::Deep;
+    return std::nullopt;
+}
+
+inline std::optional<uint16_t> DetectIexProtocolId(const std::string& pcap_name) {
+    char errbuf[PCAP_ERRBUF_SIZE];
+    std::unique_ptr<pcap_t, decltype(&pcap_close)> handle(pcap_open_offline(pcap_name.c_str(), errbuf), &pcap_close);
+    if (!handle) {
+        throw std::ios_base::failure(errbuf);
+    }
+
+    pcap_pkthdr* header = nullptr;
+    const u_char* packet_data = nullptr;
+    while (pcap_next_ex(handle.get(), &header, &packet_data) == 1) {
+        if (!header || !packet_data) continue;
+        const size_t captured_len = std::min<size_t>(header->caplen, header->len);
+        if (const auto frame =
+                PcapProcessorBase::ParseFrame({reinterpret_cast<const std::byte*>(packet_data), captured_len})) {
+            return frame->info.message_protocol_id;
+        }
+    }
+    return std::nullopt;
+}
+
+inline IexFeed DetectIexFeed(const std::string& pcap_name) {
+    const auto protocol_id = DetectIexProtocolId(pcap_name);
+    if (!protocol_id) {
+        throw std::runtime_error("no valid IEX-TP packets found in " + pcap_name);
+    }
+    if (const auto feed = FeedFromProtocolId(*protocol_id)) {
+        return *feed;
+    }
+    throw std::runtime_error(std::format("unsupported IEX-TP protocol_id: {:#06x}", *protocol_id));
+}
 
 template <typename Derived>
 class IexTpProcessor : public PcapProcessor<Derived> {

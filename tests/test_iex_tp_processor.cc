@@ -83,13 +83,14 @@ std::vector<uint8_t> MakeBlock(uint8_t msg_type, uint16_t body_len, uint8_t fill
     return block;
 }
 
-std::vector<uint8_t> BuildUdpFrame(const std::vector<uint8_t>& payload, uint16_t msg_count, uint64_t first_seq) {
+std::vector<uint8_t> BuildUdpFrame(const std::vector<uint8_t>& payload, uint16_t msg_count, uint64_t first_seq,
+                                   uint16_t protocol_id = kTopsProtocolId) {
     std::vector<uint8_t> frame(42, 0x00);
     frame[14] = 0x45;  // IPv4 IHL=5
     frame[23] = 17;    // UDP
     frame.push_back(1);
     frame.push_back(0);
-    AppendLE<uint16_t>(frame, 0x8003);
+    AppendLE<uint16_t>(frame, protocol_id);
     AppendLE<uint32_t>(frame, 1);
     AppendLE<uint32_t>(frame, 1);
     AppendLE<uint16_t>(frame, static_cast<uint16_t>(payload.size()));
@@ -101,7 +102,7 @@ std::vector<uint8_t> BuildUdpFrame(const std::vector<uint8_t>& payload, uint16_t
     return frame;
 }
 
-void WriteSingleFramePcap(const std::filesystem::path& path, const std::vector<uint8_t>& frame) {
+void WriteFramesPcap(const std::filesystem::path& path, const std::vector<std::vector<uint8_t>>& frames) {
     std::vector<uint8_t> file;
     AppendLE<uint32_t>(file, 0xa1b2c3d4u);
     AppendLE<uint16_t>(file, 2);
@@ -110,15 +111,21 @@ void WriteSingleFramePcap(const std::filesystem::path& path, const std::vector<u
     AppendLE<uint32_t>(file, 0);
     AppendLE<uint32_t>(file, 65535);
     AppendLE<uint32_t>(file, 1);
-    AppendLE<uint32_t>(file, 1507200000u);
-    AppendLE<uint32_t>(file, 0u);
-    AppendLE<uint32_t>(file, static_cast<uint32_t>(frame.size()));
-    AppendLE<uint32_t>(file, static_cast<uint32_t>(frame.size()));
-    file.insert(file.end(), frame.begin(), frame.end());
+    for (const auto& frame : frames) {
+        AppendLE<uint32_t>(file, 1507200000u);
+        AppendLE<uint32_t>(file, 0u);
+        AppendLE<uint32_t>(file, static_cast<uint32_t>(frame.size()));
+        AppendLE<uint32_t>(file, static_cast<uint32_t>(frame.size()));
+        file.insert(file.end(), frame.begin(), frame.end());
+    }
 
     std::ofstream out(path, std::ios::binary);
     ASSERT_TRUE(out.is_open());
     out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+}
+
+void WriteSingleFramePcap(const std::filesystem::path& path, const std::vector<uint8_t>& frame) {
+    WriteFramesPcap(path, {frame});
 }
 
 }  // namespace
@@ -296,4 +303,61 @@ TEST(IexTpProcessorTest, TopsProcessorTracksSharedSessionAndMonotonicSeqNum) {
     EXPECT_EQ(proc.TruncatedMessageCount(), 1u);
     EXPECT_EQ(proc.SeqNum(), 4u);
     EXPECT_EQ(proc.Session(), MarketSession::Regular);
+}
+
+TEST(IexTpProtocolIdTest, MapsProtocolIdsAndParsesFeedNames) {
+    EXPECT_EQ(FeedFromProtocolId(kTopsProtocolId), IexFeed::Tops);
+    EXPECT_EQ(FeedFromProtocolId(kDeepProtocolId), IexFeed::Deep);
+    EXPECT_EQ(FeedFromProtocolId(0x8002), std::nullopt);
+    EXPECT_EQ(FeedFromProtocolId(0x0000), std::nullopt);
+    EXPECT_EQ(FeedFromProtocolId(0xFFFF), std::nullopt);
+
+    EXPECT_EQ(ParseIexFeed("tops"), IexFeed::Tops);
+    EXPECT_EQ(ParseIexFeed("deep"), IexFeed::Deep);
+    EXPECT_EQ(ParseIexFeed(""), std::nullopt);
+    EXPECT_EQ(ParseIexFeed("TOPS"), std::nullopt);
+    EXPECT_EQ(ParseIexFeed("DEEP"), std::nullopt);
+    EXPECT_EQ(ParseIexFeed("deep+"), std::nullopt);
+}
+
+TEST(IexTpProtocolIdTest, DetectsTopsAndDeepAndSkipsMalformedLeadingFrames) {
+    test_helpers::TempDir tmp("iex_tp_detect_feed");
+
+    const auto tops_pcap = tmp.path / "tops_heartbeat.pcap";
+    WriteSingleFramePcap(tops_pcap, BuildUdpFrame({}, 0, 1, kTopsProtocolId));
+    EXPECT_EQ(DetectIexProtocolId(tops_pcap.string()), kTopsProtocolId);
+    EXPECT_EQ(DetectIexFeed(tops_pcap.string()), IexFeed::Tops);
+
+    const auto deep_pcap = tmp.path / "deep_with_noise.pcap";
+    std::vector<uint8_t> short_frame(12, 0x00);
+    auto icmp_frame = BuildUdpFrame({}, 0, 1, kTopsProtocolId);
+    icmp_frame[23] = 1;  // ICMP, must be skipped
+    auto deep_frame = BuildUdpFrame(MakeSystemEventBlock('R'), 1, 1, kDeepProtocolId);
+    WriteFramesPcap(deep_pcap, {short_frame, icmp_frame, deep_frame});
+
+    EXPECT_EQ(DetectIexProtocolId(deep_pcap.string()), kDeepProtocolId);
+    EXPECT_EQ(DetectIexFeed(deep_pcap.string()), IexFeed::Deep);
+}
+
+TEST(IexTpProtocolIdTest, RejectsUnsupportedProtocolIdEmptyPcapAndMissingFile) {
+    test_helpers::TempDir tmp("iex_tp_detect_errors");
+
+    const auto unsupported_pcap = tmp.path / "tops15.pcap";
+    WriteSingleFramePcap(unsupported_pcap, BuildUdpFrame({}, 0, 1, 0x8002));
+    EXPECT_EQ(DetectIexProtocolId(unsupported_pcap.string()), 0x8002u);
+    try {
+        (void)DetectIexFeed(unsupported_pcap.string());
+        FAIL() << "expected std::runtime_error";
+    } catch (const std::runtime_error& e) {
+        EXPECT_NE(std::string(e.what()).find("0x8002"), std::string::npos) << e.what();
+    }
+
+    const auto empty_pcap = tmp.path / "empty.pcap";
+    WriteFramesPcap(empty_pcap, {});
+    EXPECT_EQ(DetectIexProtocolId(empty_pcap.string()), std::nullopt);
+    EXPECT_THROW((void)DetectIexFeed(empty_pcap.string()), std::runtime_error);
+
+    const auto missing = tmp.path / "missing.pcap";
+    EXPECT_THROW((void)DetectIexProtocolId(missing.string()), std::ios_base::failure);
+    EXPECT_THROW((void)DetectIexFeed(missing.string()), std::ios_base::failure);
 }

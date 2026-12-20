@@ -1,16 +1,20 @@
 #include <exception>
 #include <iostream>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
+#include "processors/iex_tp_processor.h"
 #include "processors/tops_processor.h"
 
 namespace {
 
 void PrintUsage(std::ostream& out, std::string_view prog) {
-    out << "Usage: " << prog << " <pcap_file>\n"
+    out << "Usage: " << prog << " [--feed tops|deep] <pcap_file>\n"
         << "Options:\n"
-        << "  -h, --help    Show this help message and exit\n";
+        << "  --feed <tops|deep>  Override IEX-TP protocol_id auto-detection\n"
+        << "  -h, --help          Show this help message and exit\n";
 }
 
 }  // namespace
@@ -18,20 +22,50 @@ void PrintUsage(std::ostream& out, std::string_view prog) {
 int main(int argc, char* argv[]) {
     const std::string_view prog = (argc > 0 && argv[0] != nullptr && argv[0][0] != '\0') ? argv[0] : "easyiex";
 
-    if (argc == 2) {
-        const std::string_view arg = argv[1];
+    std::optional<IexFeed> feed_override;
+    std::optional<std::string> pcap_path;
+    auto usage_error = [&](std::string_view msg = {}) {
+        if (!msg.empty()) std::cerr << prog << ": error: " << msg << '\n';
+        PrintUsage(std::cerr, prog);
+        return 2;
+    };
+
+    for (int i = 1; i < argc; ++i) {
+        const std::string_view arg = argv[i];
         if (arg == "-h" || arg == "--help") {
             PrintUsage(std::cout, prog);
             return 0;
         }
-    } else {
-        PrintUsage(std::cerr, prog);
-        return 2;
+        if (arg == "--feed" || arg.starts_with("--feed=")) {
+            std::string_view val;
+            if (arg == "--feed") {
+                if (++i >= argc) return usage_error("missing value for --feed");
+                val = argv[i];
+            } else {
+                val = arg.substr(7);
+            }
+            const auto parsed = ParseIexFeed(val);
+            if (!parsed) return usage_error("invalid feed '" + std::string(val) + "' (expected tops or deep)");
+            feed_override = parsed;
+        } else if (arg.starts_with('-')) {
+            return usage_error("unknown option: " + std::string(arg));
+        } else if (pcap_path) {
+            return usage_error();
+        } else {
+            pcap_path = std::string(arg);
+        }
     }
 
+    if (!pcap_path) return usage_error();
+
     try {
-        TopsProcessor tops_processor{std::string(argv[1])};
-        tops_processor.InitialPass();
+        const IexFeed feed = feed_override ? *feed_override : DetectIexFeed(*pcap_path);
+        if (feed == IexFeed::Tops) {
+            TopsProcessor tops_processor{*pcap_path};
+            tops_processor.InitialPass();
+        } else {
+            throw std::runtime_error("DEEP feed is not implemented yet");
+        }
     } catch (const std::exception& e) {
         std::cerr << prog << ": error: " << e.what() << '\n';
         return 1;
