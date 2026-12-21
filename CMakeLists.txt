@@ -62,6 +62,7 @@ find_package(Boost REQUIRED)
 find_package(Threads REQUIRED)
 
 add_library(easyiex_lib STATIC
+    include/book/order_book.h
     include/utils/structures.h
     include/utils/worker_pool.h
     include/persistence/table_builder_base.h
@@ -112,6 +113,7 @@ if(EASYIEX_BUILD_TESTS)
         tests/test_deep_processor.cc
         tests/test_endian_utils.cc
         tests/test_iex_tp_processor.cc
+        tests/test_order_book.cc
         tests/test_pcap_processor.cc
         tests/test_symbol_dict_worker.cc
         tests/test_table_builders.cc
