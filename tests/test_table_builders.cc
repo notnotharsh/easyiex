@@ -2,9 +2,12 @@
 
 #include <cstdint>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
+#include "book/order_book.h"
+#include "persistence/book_l2_table_builder.h"
 #include "persistence/official_price_table_builder.h"
 #include "persistence/price_level_update_table_builder.h"
 #include "persistence/quote_update_table_builder.h"
@@ -23,6 +26,7 @@ TEST(TableBuilders, EmptyCloseDoesNotWriteFiles) {
     TradeBreakTableBuilder(syms, (tmp.path / "tb.parquet").string(), 2).Close();
     OfficialPriceTableBuilder(syms, (tmp.path / "op.parquet").string(), 2).Close();
     PriceLevelUpdateTableBuilder(syms, (tmp.path / "plu.parquet").string(), 2).Close();
+    BookL2TableBuilder(syms, (tmp.path / "book_l2.parquet").string(), 10, 2).Close();
     EXPECT_TRUE(std::filesystem::is_empty(tmp.path));
 }
 
@@ -111,6 +115,68 @@ TEST(TableBuilders, PriceLevelUpdateMultiRowGroupGrowingDictAndSchema) {
     ExpectPriceLevelRow(*table, 2, 3, 3000, "SPY", 0, 4500000, 350, 0x01, 2);
 }
 
+TEST(TableBuilders, BookL2MultiRowGroupGrowingDictNullPaddingAndTruncation) {
+    TempDir tmp("builder_book_l2");
+    const auto path = tmp.path / "book_l2.parquet";
+    std::vector<std::string> syms{"AAPL"};
+    constexpr size_t kDepth = 3;
+    BookL2TableBuilder b(syms, path.string(), kDepth, /*flush_threshold=*/2);
+    EXPECT_EQ(b.Depth(), kDepth);
+
+    const std::vector<PriceLevel> bids0 = {{1502500, 200}, {1502400, 150}};
+    const std::vector<PriceLevel> asks0 = {{1502600, 300}};
+    b.AddRow({1, 1000, 0, bids0, asks0, 1});
+
+    const std::vector<PriceLevel> bids1 = {{1502500, 250}, {1502400, 150}, {1502300, 100}, {1502200, 50}};
+    const std::vector<PriceLevel> asks1 = {{1502600, 300}, {1502700, 400}, {1502800, 500}};
+    b.AddRow({2, 2000, 0, bids1, asks1, 1});
+
+    syms.push_back("SPY");
+    const std::vector<PriceLevel> empty_levels;
+    b.AddRow({3, 3000, 1, empty_levels, empty_levels, 2});
+    b.Close();
+
+    auto [table, rgs] = ReadParquet(path);
+    EXPECT_EQ(rgs, 2);
+    ASSERT_EQ(table->num_rows(), 3);
+    ExpectSchema(
+        *table->schema(),
+        {"seq_num", "timestamp", "symbol", "bid_px_0", "bid_px_1", "bid_px_2", "bid_sz_0", "bid_sz_1", "bid_sz_2",
+         "ask_px_0", "ask_px_1", "ask_px_2", "ask_sz_0", "ask_sz_1", "ask_sz_2", "session"},
+        {Type::UINT64, Type::UINT64, Type::STRING, Type::INT64, Type::INT64, Type::INT64, Type::UINT32, Type::UINT32,
+         Type::UINT32, Type::INT64, Type::INT64, Type::INT64, Type::UINT32, Type::UINT32, Type::UINT32, Type::UINT8});
+
+    ExpectBookL2Row(*table, 0, kDepth, 1, 1000, "AAPL", bids0, asks0, 1);
+    const std::vector<PriceLevel> bids1_top3(bids1.begin(), bids1.begin() + 3);
+    ExpectBookL2Row(*table, 1, kDepth, 2, 2000, "AAPL", bids1_top3, asks1, 1);
+    ExpectBookL2Row(*table, 2, kDepth, 3, 3000, "SPY", empty_levels, empty_levels, 2);
+}
+
+TEST(TableBuilders, BookL2DefaultDepthWithOrderBookAndZeroDepthThrows) {
+    TempDir tmp("builder_book_l2_default");
+    std::vector<std::string> syms{"MSFT"};
+
+    EXPECT_THROW(BookL2TableBuilder(syms, (tmp.path / "invalid.parquet").string(), /*depth=*/0), std::invalid_argument);
+    EXPECT_TRUE(std::filesystem::is_empty(tmp.path));
+
+    OrderBook book;
+    book.Upsert(BookSide::Buy, 3100000, 100);
+    book.Upsert(BookSide::Buy, 3101000, 250);
+    book.Upsert(BookSide::Sell, 3102000, 300);
+
+    const auto path = tmp.path / "book_l2_default.parquet";
+    BookL2TableBuilder b(syms, path.string());
+    EXPECT_EQ(b.Depth(), 10u);
+    b.AddRow({42, 9999, 0, book.TopBids(b.Depth()), book.TopAsks(b.Depth()), 1});
+    b.Close();
+
+    auto [table, rgs] = ReadParquet(path);
+    EXPECT_EQ(rgs, 1);
+    ASSERT_EQ(table->num_rows(), 1);
+    ASSERT_EQ(table->num_columns(), 44);
+    ExpectBookL2Row(*table, 0, 10, 42, 9999, "MSFT", book.TopBids(10), book.TopAsks(10), 1);
+}
+
 TEST(TableBuilders, DoubleCloseIsIdempotentAcrossAllBuilders) {
     TempDir tmp("builders_double_close");
     const std::vector<std::string> syms{"AAPL"};
@@ -164,6 +230,20 @@ TEST(TableBuilders, DoubleCloseIsIdempotentAcrossAllBuilders) {
         ASSERT_EQ(table->num_rows(), 1);
         ExpectPriceLevelRow(*table, 0, 7, 4000, "AAPL", 1, 1503000, 100, 0x01, 1);
     }
+
+    {
+        const auto path = tmp.path / "book_l2.parquet";
+        BookL2TableBuilder b(syms, path.string(), /*depth=*/2, /*flush_threshold=*/4);
+        const std::vector<PriceLevel> bids = {{1502500, 200}};
+        const std::vector<PriceLevel> asks = {{1503000, 100}};
+        b.AddRow({8, 5000, 0, bids, asks, 1});
+        EXPECT_NO_THROW(b.Close());
+        EXPECT_NO_THROW(b.Close());
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 1);
+        ExpectBookL2Row(*table, 0, 2, 8, 5000, "AAPL", bids, asks, 1);
+    }
 }
 
 TEST(TableBuilders, ExactFlushThresholdBoundaries) {
@@ -201,6 +281,26 @@ TEST(TableBuilders, ExactFlushThresholdBoundaries) {
     verify.template operator()<PriceLevelUpdateTableBuilder>("price_level", [](size_t i) {
         return PriceLevelUpdate{i + 1, 1000 + i, 0, BookSide::Buy, 1500000, 100, 0x01, 1};
     });
+
+    {
+        TempDir tmp("builder_threshold_book_l2");
+        const std::vector<PriceLevel> bids = {{1500000, 100}};
+        const std::vector<PriceLevel> asks = {{1500100, 200}};
+        for (size_t count : {kThreshold, kThreshold + 1}) {
+            const auto path = tmp.path / ("book_l2_" + std::to_string(count) + ".parquet");
+            BookL2TableBuilder b(syms, path.string(), /*depth=*/2, kThreshold);
+            for (size_t i = 0; i < count; ++i) {
+                b.AddRow({i + 1, 1000 + i, 0, bids, asks, 1});
+            }
+            b.Close();
+            auto [table, rgs] = ReadParquet(path);
+            EXPECT_EQ(rgs, count == kThreshold ? 1 : 2) << "book_l2 count=" << count;
+            ASSERT_EQ(table->num_rows(), static_cast<int64_t>(count)) << "book_l2 count=" << count;
+            for (size_t i = 0; i < count; ++i) {
+                EXPECT_EQ(ColumnAs<arrow::UInt64Array>(*table, "timestamp")->Value(static_cast<int64_t>(i)), 1000 + i);
+            }
+        }
+    }
 }
 
 TEST(TableBuilders, ExtremeNumericLimitsAndSymbolBoundaries) {
@@ -272,5 +372,25 @@ TEST(TableBuilders, ExtremeNumericLimitsAndSymbolBoundaries) {
         ExpectPriceLevelRow(*table, 0, 0, 0, "", 0, kI64Min, 0, 0, 0);
         ExpectPriceLevelRow(*table, 1, kU64Max, kU64Max, "ABCDEFGH", 1, kI64Max, kU32Max, kU8Max, kU8Max);
         ExpectPriceLevelRow(*table, 2, 1, 0, "ABCDEFGH", 0, 0, 0, 0, 0);
+    }
+
+    {
+        const auto path = tmp.path / "book_l2.parquet";
+        BookL2TableBuilder b(syms, path.string(), /*depth=*/2, /*flush_threshold=*/10);
+        const std::vector<PriceLevel> bids0 = {{kI64Min, 0}};
+        const std::vector<PriceLevel> asks0 = {{0, 1}};
+        const std::vector<PriceLevel> bids1 = {{kI64Max, kU32Max}, {kI64Min, 1}};
+        const std::vector<PriceLevel> asks1 = {{kI64Min, kU32Max}, {kI64Max, kU32Max}};
+        const std::vector<PriceLevel> empty_levels;
+        b.AddRow({0, 0, 0, bids0, asks0, 0});
+        b.AddRow({kU64Max, kU64Max, 1, bids1, asks1, kU8Max});
+        b.AddRow({1, 0, 1, empty_levels, empty_levels, 0});
+        b.Close();
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 3);
+        ExpectBookL2Row(*table, 0, 2, 0, 0, "", bids0, asks0, 0);
+        ExpectBookL2Row(*table, 1, 2, kU64Max, kU64Max, "ABCDEFGH", bids1, asks1, kU8Max);
+        ExpectBookL2Row(*table, 2, 2, 1, 0, "ABCDEFGH", empty_levels, empty_levels, 0);
     }
 }

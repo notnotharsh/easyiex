@@ -78,6 +78,7 @@ add_library(easyiex_lib STATIC
     src/processors/tops_processor.cc
     src/utils/endian_utils.cc
     src/utils/time_utils.cc
+    src/persistence/book_l2_table_builder.cc
     src/persistence/price_level_update_table_builder.cc
     src/persistence/quote_update_table_builder.cc
     src/persistence/trade_report_table_builder.cc

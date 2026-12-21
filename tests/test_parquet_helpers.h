@@ -7,10 +7,13 @@
 #include <unistd.h>
 
 #include <filesystem>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "book/order_book.h"
 
 namespace test_helpers {
 struct TempDir {
@@ -83,6 +86,29 @@ inline void ExpectPriceLevelRow(const arrow::Table& t, int64_t r, uint64_t seq_n
     EXPECT_EQ(ColumnAs<arrow::Int64Array>(t, "price")->Value(r), price);
     EXPECT_EQ(ColumnAs<arrow::UInt32Array>(t, "size")->Value(r), size);
     EXPECT_EQ(ColumnAs<arrow::UInt8Array>(t, "event_flags")->Value(r), event_flags);
+}
+inline void ExpectBookL2Row(const arrow::Table& t, int64_t r, size_t depth, uint64_t seq_num, uint64_t ts,
+                            const char* sym, std::span<const PriceLevel> bids, std::span<const PriceLevel> asks,
+                            uint8_t session) {
+    ExpectBase(t, r, ts, sym, session);
+    EXPECT_EQ(ColumnAs<arrow::UInt64Array>(t, "seq_num")->Value(r), seq_num);
+    auto check_side = [&](const char* side, std::span<const PriceLevel> levels) {
+        for (size_t i = 0; i < depth; ++i) {
+            const auto px = ColumnAs<arrow::Int64Array>(t, std::string(side) + "_px_" + std::to_string(i));
+            const auto sz = ColumnAs<arrow::UInt32Array>(t, std::string(side) + "_sz_" + std::to_string(i));
+            if (i < levels.size()) {
+                ASSERT_FALSE(px->IsNull(r)) << side << "_px_" << i;
+                ASSERT_FALSE(sz->IsNull(r)) << side << "_sz_" << i;
+                EXPECT_EQ(px->Value(r), levels[i].price) << side << "_px_" << i;
+                EXPECT_EQ(sz->Value(r), levels[i].size) << side << "_sz_" << i;
+            } else {
+                EXPECT_TRUE(px->IsNull(r)) << side << "_px_" << i;
+                EXPECT_TRUE(sz->IsNull(r)) << side << "_sz_" << i;
+            }
+        }
+    };
+    check_side("bid", bids);
+    check_side("ask", asks);
 }
 
 }  // namespace test_helpers
