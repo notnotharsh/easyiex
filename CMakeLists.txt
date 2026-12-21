@@ -67,6 +67,7 @@ add_library(easyiex_lib STATIC
     include/persistence/table_builder_base.h
     include/processors/deep_processor.h
     include/processors/iex_tp_processor.h
+    include/processors/deep_workers/price_level_update_worker.h
     include/processors/tops_workers/symbol_dict_worker.h
     include/processors/tops_workers/quote_update_worker.h
     include/processors/tops_workers/trade_report_worker.h
@@ -76,6 +77,7 @@ add_library(easyiex_lib STATIC
     src/processors/tops_processor.cc
     src/utils/endian_utils.cc
     src/utils/time_utils.cc
+    src/persistence/price_level_update_table_builder.cc
     src/persistence/quote_update_table_builder.cc
     src/persistence/trade_report_table_builder.cc
     src/persistence/trade_break_table_builder.cc

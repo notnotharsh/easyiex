@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "persistence/official_price_table_builder.h"
+#include "persistence/price_level_update_table_builder.h"
 #include "persistence/quote_update_table_builder.h"
 #include "persistence/trade_break_table_builder.h"
 #include "persistence/trade_report_table_builder.h"
@@ -21,6 +22,7 @@ TEST(TableBuilders, EmptyCloseDoesNotWriteFiles) {
     TradeReportTableBuilder(syms, (tmp.path / "tr.parquet").string(), 2).Close();
     TradeBreakTableBuilder(syms, (tmp.path / "tb.parquet").string(), 2).Close();
     OfficialPriceTableBuilder(syms, (tmp.path / "op.parquet").string(), 2).Close();
+    PriceLevelUpdateTableBuilder(syms, (tmp.path / "plu.parquet").string(), 2).Close();
     EXPECT_TRUE(std::filesystem::is_empty(tmp.path));
 }
 
@@ -88,6 +90,27 @@ TEST(TableBuilders, OfficialPriceMultiRowGroupGrowingDictAndSchema) {
     ExpectOfficialRow(*table, 1, 600, "DIA", 0x4D, 3907500, 0x4D);
 }
 
+TEST(TableBuilders, PriceLevelUpdateMultiRowGroupGrowingDictAndSchema) {
+    TempDir tmp("builder_price_level");
+    const auto path = tmp.path / "price_level_updates.parquet";
+    std::vector<std::string> syms{"AAPL"};
+    PriceLevelUpdateTableBuilder b(syms, path.string(), /*flush_threshold=*/2);
+    b.AddRow({1, 1000, 0, BookSide::Buy, 1502500, 200, 0x00, 1});
+    b.AddRow({2, 2000, 0, BookSide::Sell, 1503500, 0, 0x01, 1});
+    syms.push_back("SPY");
+    b.AddRow({3, 3000, 1, BookSide::Buy, 4500000, 350, 0x01, 2});
+    b.Close();
+    auto [table, rgs] = ReadParquet(path);
+    EXPECT_EQ(rgs, 2);
+    ASSERT_EQ(table->num_rows(), 3);
+    ExpectSchema(
+        *table->schema(), {"seq_num", "timestamp", "symbol", "side", "price", "size", "event_flags", "session"},
+        {Type::UINT64, Type::UINT64, Type::STRING, Type::UINT8, Type::INT64, Type::UINT32, Type::UINT8, Type::UINT8});
+    ExpectPriceLevelRow(*table, 0, 1, 1000, "AAPL", 0, 1502500, 200, 0x00, 1);
+    ExpectPriceLevelRow(*table, 1, 2, 2000, "AAPL", 1, 1503500, 0, 0x01, 1);
+    ExpectPriceLevelRow(*table, 2, 3, 3000, "SPY", 0, 4500000, 350, 0x01, 2);
+}
+
 TEST(TableBuilders, DoubleCloseIsIdempotentAcrossAllBuilders) {
     TempDir tmp("builders_double_close");
     const std::vector<std::string> syms{"AAPL"};
@@ -129,6 +152,18 @@ TEST(TableBuilders, DoubleCloseIsIdempotentAcrossAllBuilders) {
         ASSERT_EQ(table->num_rows(), 1);
         ExpectOfficialRow(*table, 0, 3000, "AAPL", 0x51, 2005000, 0x52);
     }
+
+    {
+        const auto path = tmp.path / "price_level_updates.parquet";
+        PriceLevelUpdateTableBuilder b(syms, path.string(), /*flush_threshold=*/4);
+        b.AddRow({7, 4000, 0, BookSide::Sell, 1503000, 100, 0x01, 1});
+        EXPECT_NO_THROW(b.Close());
+        EXPECT_NO_THROW(b.Close());
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 1);
+        ExpectPriceLevelRow(*table, 0, 7, 4000, "AAPL", 1, 1503000, 100, 0x01, 1);
+    }
 }
 
 TEST(TableBuilders, ExactFlushThresholdBoundaries) {
@@ -163,6 +198,9 @@ TEST(TableBuilders, ExactFlushThresholdBoundaries) {
     });
     verify.template operator()<OfficialPriceTableBuilder>(
         "official", [](size_t i) { return OfficialPrice{1000 + i, 0, 0x51, 1500000, 0x52}; });
+    verify.template operator()<PriceLevelUpdateTableBuilder>("price_level", [](size_t i) {
+        return PriceLevelUpdate{i + 1, 1000 + i, 0, BookSide::Buy, 1500000, 100, 0x01, 1};
+    });
 }
 
 TEST(TableBuilders, ExtremeNumericLimitsAndSymbolBoundaries) {
@@ -219,5 +257,20 @@ TEST(TableBuilders, ExtremeNumericLimitsAndSymbolBoundaries) {
         ExpectOfficialRow(*table, 0, 0, "", 0, kI64Min, 0);
         ExpectOfficialRow(*table, 1, kU64Max, "ABCDEFGH", kU8Max, kI64Max, kU8Max);
         ExpectOfficialRow(*table, 2, 0, "ABCDEFGH", 0, 0, 0);
+    }
+
+    {
+        const auto path = tmp.path / "price_level_updates.parquet";
+        PriceLevelUpdateTableBuilder b(syms, path.string(), /*flush_threshold=*/10);
+        b.AddRow({0, 0, 0, BookSide::Buy, kI64Min, 0, 0, 0});
+        b.AddRow({kU64Max, kU64Max, 1, BookSide::Sell, kI64Max, kU32Max, kU8Max, kU8Max});
+        b.AddRow({1, 0, 1, BookSide::Buy, 0, 0, 0, 0});
+        b.Close();
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 1);
+        ASSERT_EQ(table->num_rows(), 3);
+        ExpectPriceLevelRow(*table, 0, 0, 0, "", 0, kI64Min, 0, 0, 0);
+        ExpectPriceLevelRow(*table, 1, kU64Max, kU64Max, "ABCDEFGH", 1, kI64Max, kU32Max, kU8Max, kU8Max);
+        ExpectPriceLevelRow(*table, 2, 1, 0, "ABCDEFGH", 0, 0, 0, 0, 0);
     }
 }

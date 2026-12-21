@@ -81,6 +81,17 @@ struct OfficialPriceMsg {
 
 enum class BookSide : uint8_t { Buy = 0, Sell = 1 };
 
+struct PriceLevelUpdate {
+    uint64_t seq_num;
+    uint64_t timestamp;
+    uint16_t symbol_id;
+    BookSide side;
+    int64_t price;
+    uint32_t size;
+    uint8_t event_flags;
+    uint8_t session;
+};
+
 struct PriceLevelUpdateMsg {
     uint64_t seq_num;
     uint64_t timestamp;

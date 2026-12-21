@@ -75,5 +75,14 @@ inline void ExpectOfficialRow(const arrow::Table& t, int64_t r, uint64_t ts, con
     EXPECT_EQ(ColumnAs<arrow::UInt8Array>(t, "price_type")->Value(r), price_type);
     EXPECT_EQ(ColumnAs<arrow::Int64Array>(t, "price")->Value(r), price);
 }
+inline void ExpectPriceLevelRow(const arrow::Table& t, int64_t r, uint64_t seq_num, uint64_t ts, const char* sym,
+                                uint8_t side, int64_t price, uint32_t size, uint8_t event_flags, uint8_t session) {
+    ExpectBase(t, r, ts, sym, session);
+    EXPECT_EQ(ColumnAs<arrow::UInt64Array>(t, "seq_num")->Value(r), seq_num);
+    EXPECT_EQ(ColumnAs<arrow::UInt8Array>(t, "side")->Value(r), side);
+    EXPECT_EQ(ColumnAs<arrow::Int64Array>(t, "price")->Value(r), price);
+    EXPECT_EQ(ColumnAs<arrow::UInt32Array>(t, "size")->Value(r), size);
+    EXPECT_EQ(ColumnAs<arrow::UInt8Array>(t, "event_flags")->Value(r), event_flags);
+}
 
 }  // namespace test_helpers

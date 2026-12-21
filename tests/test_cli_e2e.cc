@@ -264,6 +264,7 @@ TEST(CliE2ETest, HelpFlagsPrintUsageAndExitZero) {
         EXPECT_TRUE(res.stderr_output.empty()) << flag << ": " << res.stderr_output;
         EXPECT_NE(res.stdout_output.find("Usage:"), std::string::npos) << flag << ": " << res.stdout_output;
         EXPECT_NE(res.stdout_output.find("--feed"), std::string::npos) << flag << ": " << res.stdout_output;
+        EXPECT_NE(res.stdout_output.find("--no-deltas"), std::string::npos) << flag << ": " << res.stdout_output;
         EXPECT_NE(res.stdout_output.find(EASYIEX_MAIN_BIN), std::string::npos) << flag << ": " << res.stdout_output;
     }
 }
@@ -277,6 +278,8 @@ TEST(CliE2ETest, InvalidFeedArgsAndUnknownFlagsExitTwo) {
         {"--feed=TOPS", "a.pcap"},
         {"--feed=", "a.pcap"},
         {"--unknown", "a.pcap"},
+        {"--no-deltas"},
+        {"--no-deltas=true", "a.pcap"},
         {"a.pcap", "--feed"},
     };
     for (const auto& args : bad_invocations) {
@@ -395,6 +398,47 @@ TEST(CliE2ETest, FeedFlagOverridesAutoDetectionAndValidatesProtocolId) {
         ASSERT_NE(official, nullptr);
         ASSERT_EQ(official->num_rows(), 1);
         test_helpers::ExpectOfficialRow(*official, 0, kTs0 + 400, "AAPL", 0x51, 1500000, 1);
+
+        if (stem == "deep_sample") {
+            const auto deltas = ReadSingleShard(out_dir / "price_level_updates");
+            ASSERT_NE(deltas, nullptr);
+            ASSERT_EQ(deltas->num_rows(), 1);
+            test_helpers::ExpectPriceLevelRow(*deltas, 0, 2, kTs0 + 100, "AAPL", 0, 1502500, 200, 0x01, 1);
+        }
+    }
+
+    // --no-deltas skips price_level_updates output for DEEP while keeping other tables intact.
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--no-deltas", deep_pcap.string()},
+             {deep_pcap.string(), "--no-deltas"},
+             {"--feed", "deep", "--no-deltas", deep_pcap.string()},
+         }) {
+        fs::remove_all(tmp.path / "output");
+        const ProcessResult res = RunMain(args, tmp.path);
+        ASSERT_TRUE(res.exited) << "terminated by signal " << res.term_signal;
+        EXPECT_EQ(res.exit_code, 0) << "stderr: " << res.stderr_output;
+        EXPECT_TRUE(res.stderr_output.empty()) << res.stderr_output;
+        EXPECT_TRUE(res.stdout_output.empty()) << res.stdout_output;
+
+        const fs::path out_dir = tmp.path / "output" / "deep_sample";
+        EXPECT_FALSE(fs::exists(out_dir / "price_level_updates"));
+        const auto trades = ReadSingleShard(out_dir / "trades");
+        ASSERT_NE(trades, nullptr);
+        ASSERT_EQ(trades->num_rows(), 1);
+        std::ifstream sm(out_dir / "shard_map.json");
+        const std::string shard_map((std::istreambuf_iterator<char>(sm)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(shard_map.find("\"price_level_updates\""), std::string::npos) << shard_map;
+    }
+
+    // --no-deltas is accepted as a no-op on TOPS feeds.
+    {
+        fs::remove_all(tmp.path / "output");
+        const ProcessResult res = RunMain({"--feed", "tops", "--no-deltas", legacy_pcap.string()}, tmp.path);
+        ASSERT_TRUE(res.exited);
+        EXPECT_EQ(res.exit_code, 0) << "stderr: " << res.stderr_output;
+        const auto quotes = ReadSingleShard(tmp.path / "output" / "legacy_tops" / "quotes");
+        ASSERT_NE(quotes, nullptr);
+        EXPECT_EQ(quotes->num_rows(), 1);
     }
 
     // Empty PCAP fails auto-detection cleanly.

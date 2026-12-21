@@ -12,9 +12,10 @@
 namespace {
 
 void PrintUsage(std::ostream& out, std::string_view prog) {
-    out << "Usage: " << prog << " [--feed tops|deep] <pcap_file>\n"
+    out << "Usage: " << prog << " [--feed tops|deep] [--no-deltas] <pcap_file>\n"
         << "Options:\n"
         << "  --feed <tops|deep>  Override IEX-TP protocol_id auto-detection\n"
+        << "  --no-deltas         Skip writing DEEP price_level_updates Parquet table\n"
         << "  -h, --help          Show this help message and exit\n";
 }
 
@@ -25,6 +26,7 @@ int main(int argc, char* argv[]) {
 
     std::optional<IexFeed> feed_override;
     std::optional<std::string> pcap_path;
+    bool no_deltas = false;
     auto usage_error = [&](std::string_view msg = {}) {
         if (!msg.empty()) std::cerr << prog << ": error: " << msg << '\n';
         PrintUsage(std::cerr, prog);
@@ -37,7 +39,9 @@ int main(int argc, char* argv[]) {
             PrintUsage(std::cout, prog);
             return 0;
         }
-        if (arg == "--feed" || arg.starts_with("--feed=")) {
+        if (arg == "--no-deltas") {
+            no_deltas = true;
+        } else if (arg == "--feed" || arg.starts_with("--feed=")) {
             std::string_view val;
             if (arg == "--feed") {
                 if (++i >= argc) return usage_error("missing value for --feed");
@@ -65,7 +69,7 @@ int main(int argc, char* argv[]) {
             TopsProcessor tops_processor{*pcap_path};
             tops_processor.InitialPass();
         } else {
-            DeepProcessor deep_processor{*pcap_path};
+            DeepProcessor deep_processor{*pcap_path, "output", DeepOptions{.write_deltas = !no_deltas}};
             deep_processor.InitialPass();
         }
     } catch (const std::exception& e) {

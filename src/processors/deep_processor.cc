@@ -2,12 +2,19 @@
 
 #include "utils/endian_utils.h"
 
-DeepProcessor::DeepProcessor(std::string pcap_name, std::string output_root)
+DeepProcessor::DeepProcessor(std::string pcap_name, std::string output_root, DeepOptions options)
     : IexTpProcessor(pcap_name),
-      output_dir_(SetupOutputDirs(pcap_name, output_root, {"trades", "breaks", "official_prices"})),
+      output_dir_(
+          options.write_deltas
+              ? SetupOutputDirs(pcap_name, output_root, {"trades", "breaks", "official_prices", "price_level_updates"})
+              : SetupOutputDirs(pcap_name, output_root, {"trades", "breaks", "official_prices"})),
       trade_pool_(output_dir_ + "/trades/trades_"),
       break_pool_(output_dir_ + "/breaks/breaks_"),
-      official_pool_(output_dir_ + "/official_prices/official_prices_") {}
+      official_pool_(output_dir_ + "/official_prices/official_prices_") {
+    if (options.write_deltas) {
+        price_level_pool_.emplace(output_dir_ + "/price_level_updates/price_level_updates_");
+    }
+}
 
 std::optional<PriceLevelUpdateMsg> DeepProcessor::DecodePriceLevelUpdate(std::span<const std::byte> packet,
                                                                          uint64_t seq_num, uint8_t session) noexcept {
@@ -74,6 +81,9 @@ void DeepProcessor::ProcessPriceLevelUpdate(std::span<const std::byte> packet, u
         return;
     }
     ++price_level_update_count_;
+    if (price_level_pool_) {
+        price_level_pool_->Dispatch(update->raw_symbol, *update);
+    }
     if (price_level_handler_) {
         price_level_handler_(*update);
     }
@@ -83,7 +93,14 @@ void DeepProcessor::WriteToParquet() {
     trade_pool_.Close();
     break_pool_.Close();
     official_pool_.Close();
-    WriteShardMapFile(output_dir_, ShardMapTable{"trades", trade_pool_}, ShardMapTable{"breaks", break_pool_},
-                      ShardMapTable{"official_prices", official_pool_});
+    if (price_level_pool_) {
+        price_level_pool_->Close();
+        WriteShardMapFile(output_dir_, ShardMapTable{"trades", trade_pool_}, ShardMapTable{"breaks", break_pool_},
+                          ShardMapTable{"official_prices", official_pool_},
+                          ShardMapTable{"price_level_updates", *price_level_pool_});
+    } else {
+        WriteShardMapFile(output_dir_, ShardMapTable{"trades", trade_pool_}, ShardMapTable{"breaks", break_pool_},
+                          ShardMapTable{"official_prices", official_pool_});
+    }
     FlushMessageStats();
 }
