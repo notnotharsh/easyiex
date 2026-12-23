@@ -332,3 +332,37 @@ TEST(WorkerPoolUnit, BatchBoundariesAndShardRouting) {
     clamped.Close();
     VerifyMockPool(clamped, 1, "clamped_", sent_seq, kBatchSize + 5);
 }
+
+TEST(WorkerPoolStress, IntermittentBurstsWakeSleepingWorkersWithoutLostWakeups) {
+    constexpr int kWorkers = 4;
+    const auto keys = KeysForShards(kWorkers);
+    WorkerPool<RecordingWorker, SeqMsg> pool("wake_", kWorkers);
+    SeqMap sent_seq;
+    size_t expected_total = 0;
+
+    // Shards 0 and 1 receive multiple spaced-out full batches (exercising sleep/wake cycles);
+    // shard 2 receives a sub-batch tail only; shard 3 remains completely idle.
+    for (int burst = 0; burst < 6; ++burst) {
+        for (int s : {0, 1}) {
+            for (size_t i = 0; i < kBatchSize; ++i) {
+                const int64_t key = keys[static_cast<size_t>(s)];
+                pool.Dispatch(key, SeqMsg{key, sent_seq[key]++});
+                ++expected_total;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    for (size_t i = 0; i < 17; ++i) {
+        pool.Dispatch(keys[0], SeqMsg{keys[0], sent_seq[keys[0]]++});
+        pool.Dispatch(keys[2], SeqMsg{keys[2], sent_seq[keys[2]]++});
+        expected_total += 2;
+    }
+    // Pause before Close() so started workers go back to sleep before shutdown wakeup.
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    pool.Close();
+
+    const std::array<size_t, kWorkers> expected_counts = {6 * kBatchSize + 17, 6 * kBatchSize, 17u, 0u};
+    VerifyMockPool(pool, kWorkers, "wake_", sent_seq, expected_total);
+    pool.ForEachWorker(
+        [&](int idx, const RecordingWorker& w) { EXPECT_EQ(w.processed, expected_counts[static_cast<size_t>(idx)]); });
+}
