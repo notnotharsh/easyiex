@@ -8,6 +8,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include "processors/pcap_processor.h"
@@ -280,4 +281,121 @@ TEST(PcapProcessorInitialPass, HonorsCaplenAndSkipsMalformedRecordsInPcapFile) {
     EXPECT_EQ(proc.DroppedPacketCount(), 3u);
     ASSERT_EQ(proc.blocks.size(), 1u);
     EXPECT_EQ(proc.blocks[0], valid_blk);
+}
+
+TEST(PcapProcessorInitialPass, FastPathHandlesEndiannessNanosecondSnaplenTruncationAndMultiBuffer) {
+    test_helpers::TempDir tmp("pcap_fast_path");
+    const auto blk = MakeBlock(0x51, 10, 0x5A);
+    const auto frame = BuildFrame(17, blk, static_cast<uint16_t>(blk.size()), 1);
+    const auto frame_len = static_cast<uint32_t>(frame.size());
+
+    auto write_custom = [&](const std::filesystem::path& path, uint32_t magic, bool big_endian, uint32_t snaplen,
+                            const std::vector<RawPcapRecord>& records, const std::vector<uint8_t>& tail = {}) {
+        std::vector<uint8_t> file;
+        auto put16 = [&](uint16_t v) {
+            if (big_endian) {
+                file.push_back(static_cast<uint8_t>((v >> 8) & 0xFF));
+                file.push_back(static_cast<uint8_t>(v & 0xFF));
+            } else {
+                AppendLE<uint16_t>(file, v);
+            }
+        };
+        auto put32 = [&](uint32_t v) {
+            if (big_endian) {
+                for (int i = 3; i >= 0; --i)
+                    file.push_back(static_cast<uint8_t>((v >> (8 * i)) & 0xFF));
+            } else {
+                AppendLE<uint32_t>(file, v);
+            }
+        };
+        put32(magic);
+        put16(2);
+        put16(4);
+        put32(0);
+        put32(0);
+        put32(snaplen);
+        put32(1);
+        for (const auto& rec : records) {
+            put32(1507200000u);
+            put32(0u);
+            put32(rec.incl_len);
+            put32(rec.orig_len);
+            file.insert(file.end(), rec.bytes.begin(), rec.bytes.end());
+        }
+        file.insert(file.end(), tail.begin(), tail.end());
+        std::ofstream out(path, std::ios::binary);
+        ASSERT_TRUE(out.is_open());
+        out.write(reinterpret_cast<const char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    };
+
+    // Little-endian nanosecond, big-endian microsecond, and big-endian nanosecond classic PCAP files.
+    for (const auto& [name, magic, be] : std::vector<std::tuple<const char*, uint32_t, bool>>{
+             {"le_ns.pcap", 0xa1b23c4du, false},
+             {"be_us.pcap", 0xa1b2c3d4u, true},
+             {"be_ns.pcap", 0xa1b23c4du, true},
+         }) {
+        const auto p = tmp.path / name;
+        write_custom(p, magic, be, 65535, {{frame_len, frame_len, frame}, {frame_len, frame_len, frame}});
+        RecordingProcessor proc(p.string());
+        ASSERT_NO_THROW(proc.InitialPass()) << name;
+        EXPECT_TRUE(proc.write_called) << name;
+        EXPECT_EQ(proc.DroppedPacketCount(), 0u) << name;
+        ASSERT_EQ(proc.blocks.size(), 2u) << name;
+        EXPECT_EQ(proc.blocks[0], blk) << name;
+    }
+
+    // Zero-length record, snaplen clamping (advancing full incl_len), and truncated trailing header/body.
+    {
+        const auto p = tmp.path / "edge_records.pcap";
+        std::vector<uint8_t> oversized = frame;
+        oversized.insert(oversized.end(), 16, 0xEE);
+        write_custom(p, 0xa1b2c3d4u, false, frame_len,
+                     {{0u, 0u, {}},
+                      {static_cast<uint32_t>(oversized.size()), static_cast<uint32_t>(oversized.size()), oversized},
+                      {frame_len, frame_len, frame}},
+                     /*tail=*/{1, 2, 3, 4, 5});  // 5-byte truncated trailing record header
+        RecordingProcessor proc(p.string());
+        ASSERT_NO_THROW(proc.InitialPass());
+        EXPECT_EQ(proc.DroppedPacketCount(), 1u);
+        ASSERT_EQ(proc.blocks.size(), 2u);
+    }
+
+    // snaplen == 0 uses max snaplen; truncated body stops cleanly; >max snaplen stops cleanly.
+    {
+        const auto p = tmp.path / "trunc_body.pcap";
+        std::vector<uint8_t> half(frame.begin(), frame.begin() + 20);
+        write_custom(p, 0xa1b2c3d4u, false, 0, {{frame_len, frame_len, frame}, {frame_len, frame_len, half}});
+        RecordingProcessor proc(p.string());
+        ASSERT_NO_THROW(proc.InitialPass());
+        EXPECT_EQ(proc.blocks.size(), 1u);
+    }
+    {
+        const auto p = tmp.path / "oversized_caplen.pcap";
+        write_custom(p, 0xa1b2c3d4u, false, 65535, {{frame_len, frame_len, frame}, {300000u, 300000u, frame}});
+        RecordingProcessor proc(p.string());
+        ASSERT_NO_THROW(proc.InitialPass());
+        EXPECT_EQ(proc.blocks.size(), 1u);
+    }
+
+    // Multi-buffer PCAP (> 512 KiB) exercises buffer compaction and refills across record boundaries.
+    {
+        const auto p = tmp.path / "multibuf.pcap";
+        const size_t n_pkts = (600 * 1024) / (16 + frame.size()) + 1;
+        std::vector<RawPcapRecord> recs(n_pkts, {frame_len, frame_len, frame});
+        write_custom(p, 0xa1b2c3d4u, false, 65535, recs);
+        RecordingProcessor proc(p.string());
+        ASSERT_NO_THROW(proc.InitialPass());
+        EXPECT_EQ(proc.DroppedPacketCount(), 0u);
+        EXPECT_EQ(proc.blocks.size(), n_pkts);
+    }
+
+    // Truncated/invalid file (< 24 bytes) falls back to libpcap and throws std::ios_base::failure.
+    {
+        const auto p = tmp.path / "too_short.pcap";
+        std::ofstream out(p, std::ios::binary);
+        out.write("not a pcap", 10);
+        out.close();
+        RecordingProcessor proc(p.string());
+        EXPECT_THROW(proc.InitialPass(), std::ios_base::failure);
+    }
 }

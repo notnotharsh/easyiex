@@ -63,6 +63,14 @@ TEST(ReadLittleEndian, SignedIntegersAndLimits) {
     EXPECT_EQ(ReadLittleEndian<int64_t>(Bytes(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F)),
               std::numeric_limits<int64_t>::max());
     EXPECT_EQ(ReadLittleEndian<int64_t>(Bytes(0xEB, 0x7E, 0x16, 0x82, 0x0B, 0xEF, 0xDD, 0xEE)), -1234567890123456789LL);
+
+    constexpr auto kMinI64 = Bytes(0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80);
+    constexpr auto kNegOne = Bytes(0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF);
+    constexpr auto kU32 = Bytes(0xAA, 0x78, 0x56, 0x34, 0x12);
+    static_assert(ReadLittleEndian<int64_t>(kMinI64) == std::numeric_limits<int64_t>::min());
+    static_assert(ReadLittleEndian<int64_t>(kNegOne) == -1);
+    static_assert(ReadLittleEndian<uint32_t>(kU32, 1) == 0x12345678u);
+    EXPECT_EQ(ReadLittleEndian<uint32_t>(kU32, 1), 0x12345678u);
 }
 
 static int64_t TickerToInt64(const char* s) {

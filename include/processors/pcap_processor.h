@@ -2,15 +2,21 @@
 #include <pcap.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
 #include <ios>
 #include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <system_error>
 #include <utility>
+#include <vector>
 
 #include "utils/endian_utils.h"
 #include "utils/time_utils.h"
@@ -105,21 +111,22 @@ public:
     uint64_t DroppedPacketCount() const noexcept { return dropped_packet_count_; }
 
     void InitialPass() {
-        char errbuf[PCAP_ERRBUF_SIZE];
-        std::unique_ptr<pcap_t, decltype(&pcap_close)> handle(pcap_open_offline(pcap_name_.c_str(), errbuf),
-                                                              &pcap_close);
-        if (!handle) {
-            throw std::ios_base::failure(errbuf);
-        }
+        if (!TryFastClassicPcapPass()) {
+            char errbuf[PCAP_ERRBUF_SIZE];
+            std::unique_ptr<pcap_t, decltype(&pcap_close)> handle(pcap_open_offline(pcap_name_.c_str(), errbuf),
+                                                                  &pcap_close);
+            if (!handle) {
+                throw std::ios_base::failure(errbuf);
+            }
 
-        pcap_pkthdr* header = nullptr;
-        const u_char* packet_data = nullptr;
-        while (pcap_next_ex(handle.get(), &header, &packet_data) == 1) {
-            if (!header || !packet_data) continue;
-            const size_t captured_len = std::min<size_t>(header->caplen, header->len);
-            ProcessFrame({reinterpret_cast<const std::byte*>(packet_data), captured_len});
+            pcap_pkthdr* header = nullptr;
+            const u_char* packet_data = nullptr;
+            while (pcap_next_ex(handle.get(), &header, &packet_data) == 1) {
+                if (!header || !packet_data) continue;
+                const size_t captured_len = std::min<size_t>(header->caplen, header->len);
+                ProcessFrame({reinterpret_cast<const std::byte*>(packet_data), captured_len});
+            }
         }
-        handle.reset();
         static_cast<Derived*>(this)->WriteToParquet();
     }
 
@@ -144,6 +151,94 @@ public:
     MessageInfo ProcessHeader(std::span<const std::byte> packet) const { return ParseHeader(packet); }
 
 private:
+    static constexpr size_t kPcapGlobalHeaderLength = 24;
+    static constexpr size_t kPcapRecordHeaderLength = 16;
+    static constexpr uint32_t kPcapMaxSnaplen = 262144;
+    static constexpr uint32_t kPcapLinkTypeEthernet = 1;
+    static constexpr size_t kReadBufferSize = 512 * 1024;
+
+    struct FileCloser {
+        void operator()(std::FILE* fp) const noexcept {
+            if (fp) std::fclose(fp);
+        }
+    };
+
+    bool TryFastClassicPcapPass() {
+        if (pcap_name_.empty() || pcap_name_ == "-") return false;
+        std::error_code ec;
+        if (!std::filesystem::is_regular_file(pcap_name_, ec) || ec) return false;
+
+        std::unique_ptr<std::FILE, FileCloser> file(std::fopen(pcap_name_.c_str(), "rb"));
+        if (!file) return false;
+        std::setvbuf(file.get(), nullptr, _IONBF, 0);
+
+        std::vector<std::byte> buf(kReadBufferSize);
+        size_t pos = 0;
+        size_t valid = 0;
+        bool eof = false;
+
+        auto ensure = [&](size_t need) -> bool {
+            if (valid - pos >= need) return true;
+            if (eof) return false;
+            const size_t remaining = valid - pos;
+            if (remaining > 0 && pos > 0) {
+                std::memmove(buf.data(), buf.data() + pos, remaining);
+            }
+            pos = 0;
+            valid = remaining;
+            while (valid < need) {
+                const size_t n = std::fread(buf.data() + valid, 1, buf.size() - valid, file.get());
+                if (n == 0) {
+                    eof = true;
+                    return valid >= need;
+                }
+                valid += n;
+            }
+            return true;
+        };
+
+        if (!ensure(kPcapGlobalHeaderLength)) return false;
+
+        const std::span<const std::byte> ghdr{buf.data(), kPcapGlobalHeaderLength};
+        const uint32_t magic = ReadLittleEndian<uint32_t>(ghdr, 0);
+        bool swapped = false;
+        if (magic == 0xa1b2c3d4u || magic == 0xa1b23c4du) {
+            swapped = false;
+        } else if (magic == 0xd4c3b2a1u || magic == 0x4d3cb2a1u) {
+            swapped = true;
+        } else {
+            return false;
+        }
+
+        auto maybe_swap16 = [swapped](uint16_t v) noexcept { return swapped ? std::byteswap(v) : v; };
+        auto maybe_swap32 = [swapped](uint32_t v) noexcept { return swapped ? std::byteswap(v) : v; };
+
+        const uint16_t version_major = maybe_swap16(ReadLittleEndian<uint16_t>(ghdr, 4));
+        const uint16_t version_minor = maybe_swap16(ReadLittleEndian<uint16_t>(ghdr, 6));
+        const uint32_t snaplen = maybe_swap32(ReadLittleEndian<uint32_t>(ghdr, 16));
+        const uint32_t network = maybe_swap32(ReadLittleEndian<uint32_t>(ghdr, 20));
+        if (version_major != 2 || version_minor != 4 || network != kPcapLinkTypeEthernet) {
+            return false;
+        }
+
+        const uint32_t effective_snaplen = (snaplen == 0 || snaplen > kPcapMaxSnaplen) ? kPcapMaxSnaplen : snaplen;
+        pos = kPcapGlobalHeaderLength;
+
+        while (ensure(kPcapRecordHeaderLength)) {
+            const std::span<const std::byte> rhdr{buf.data() + pos, kPcapRecordHeaderLength};
+            const uint32_t incl_len = maybe_swap32(ReadLittleEndian<uint32_t>(rhdr, 8));
+            const uint32_t orig_len = maybe_swap32(ReadLittleEndian<uint32_t>(rhdr, 12));
+            pos += kPcapRecordHeaderLength;
+
+            if (incl_len > kPcapMaxSnaplen || !ensure(incl_len)) break;
+
+            const size_t captured_len = std::min<size_t>({incl_len, orig_len, effective_snaplen});
+            ProcessFrame({buf.data() + pos, captured_len});
+            pos += incl_len;
+        }
+        return true;
+    }
+
     std::string pcap_name_;
     uint64_t dropped_packet_count_ = 0;
 };
