@@ -68,6 +68,7 @@ add_library(easyiex_lib STATIC
     include/persistence/table_builder_base.h
     include/processors/deep_processor.h
     include/processors/iex_tp_processor.h
+    include/processors/deep_workers/deep_shard_worker.h
     include/processors/deep_workers/price_level_update_worker.h
     include/processors/tops_workers/symbol_dict_worker.h
     include/processors/tops_workers/quote_update_worker.h
@@ -112,6 +113,7 @@ if(EASYIEX_BUILD_TESTS)
         tests/test_cli_e2e.cc
         tests/test_deep_fuzz_corpus.cc
         tests/test_deep_processor.cc
+        tests/test_deep_shard_worker.cc
         tests/test_endian_utils.cc
         tests/test_iex_tp_processor.cc
         tests/test_order_book.cc
