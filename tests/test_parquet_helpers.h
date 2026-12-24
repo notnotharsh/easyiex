@@ -72,11 +72,21 @@ inline void ExpectTradeRow(const arrow::Table& t, int64_t r, uint64_t ts, const 
     EXPECT_EQ(ColumnAs<arrow::Int64Array>(t, "trade_id")->Value(r), trade_id);
     EXPECT_EQ(ColumnAs<arrow::UInt8Array>(t, "sale_condition_flags")->Value(r), flags);
 }
+inline void ExpectDeepTradeRow(const arrow::Table& t, int64_t r, uint64_t seq_num, uint64_t ts, const char* sym,
+                               uint32_t size, int64_t price, int64_t trade_id, uint8_t flags, uint8_t session) {
+    EXPECT_EQ(ColumnAs<arrow::UInt64Array>(t, "seq_num")->Value(r), seq_num);
+    ExpectTradeRow(t, r, ts, sym, size, price, trade_id, flags, session);
+}
 inline void ExpectOfficialRow(const arrow::Table& t, int64_t r, uint64_t ts, const char* sym, uint8_t price_type,
                               int64_t price, uint8_t session) {
     ExpectBase(t, r, ts, sym, session);
     EXPECT_EQ(ColumnAs<arrow::UInt8Array>(t, "price_type")->Value(r), price_type);
     EXPECT_EQ(ColumnAs<arrow::Int64Array>(t, "price")->Value(r), price);
+}
+inline void ExpectDeepOfficialRow(const arrow::Table& t, int64_t r, uint64_t seq_num, uint64_t ts, const char* sym,
+                                  uint8_t price_type, int64_t price, uint8_t session) {
+    EXPECT_EQ(ColumnAs<arrow::UInt64Array>(t, "seq_num")->Value(r), seq_num);
+    ExpectOfficialRow(t, r, ts, sym, price_type, price, session);
 }
 inline void ExpectPriceLevelRow(const arrow::Table& t, int64_t r, uint64_t seq_num, uint64_t ts, const char* sym,
                                 uint8_t side, int64_t price, uint32_t size, uint8_t event_flags, uint8_t session) {

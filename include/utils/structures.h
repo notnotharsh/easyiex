@@ -31,6 +31,7 @@ struct TradeReport {
     int64_t trade_id;
     uint8_t sale_condition_flags;
     uint8_t session;
+    uint64_t seq_num = 0;
 };
 
 struct TradeReportMsg {
@@ -41,6 +42,7 @@ struct TradeReportMsg {
     int64_t trade_id;
     uint8_t sale_condition_flags;
     uint8_t session;
+    uint64_t seq_num = 0;
 };
 
 struct TradeBreak {
@@ -51,6 +53,7 @@ struct TradeBreak {
     int64_t trade_id;
     uint8_t sale_condition_flags;
     uint8_t session;
+    uint64_t seq_num = 0;
 };
 
 struct TradeBreakMsg {
@@ -61,6 +64,7 @@ struct TradeBreakMsg {
     int64_t trade_id;
     uint8_t sale_condition_flags;
     uint8_t session;
+    uint64_t seq_num = 0;
 };
 
 struct OfficialPrice {
@@ -69,6 +73,7 @@ struct OfficialPrice {
     uint8_t price_type;
     int64_t price;
     uint8_t session;
+    uint64_t seq_num = 0;
 };
 
 struct OfficialPriceMsg {
@@ -77,6 +82,7 @@ struct OfficialPriceMsg {
     uint8_t price_type;
     int64_t price;
     uint8_t session;
+    uint64_t seq_num = 0;
 };
 
 enum class BookSide : uint8_t { Buy = 0, Sell = 1 };

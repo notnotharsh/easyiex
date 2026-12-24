@@ -361,3 +361,83 @@ TEST(IexTpProtocolIdTest, RejectsUnsupportedProtocolIdEmptyPcapAndMissingFile) {
     EXPECT_THROW((void)DetectIexProtocolId(missing.string()), std::ios_base::failure);
     EXPECT_THROW((void)DetectIexFeed(missing.string()), std::ios_base::failure);
 }
+
+TEST(IexTpProcessorTest, DispatchHelpersStampOptionalSeqNum) {
+    struct CapturePool {
+        std::vector<TradeReportMsg> trades;
+        std::vector<TradeBreakMsg> breaks;
+        std::vector<OfficialPriceMsg> officials;
+        void Dispatch(int64_t, const TradeReportMsg& msg) { trades.push_back(msg); }
+        void Dispatch(int64_t, const TradeBreakMsg& msg) { breaks.push_back(msg); }
+        void Dispatch(int64_t, const OfficialPriceMsg& msg) { officials.push_back(msg); }
+    };
+
+    class DispatchTestProcessor : public IexTpProcessor<DispatchTestProcessor> {
+    public:
+        DispatchTestProcessor() : IexTpProcessor("") {}
+        void ProcessMessage(uint8_t message_type, std::span<const std::byte> packet, uint64_t seq_num) {
+            if (message_type == 0x54) {
+                DispatchTradeMessage<TradeReportMsg>(pool, packet, seq_num);
+            } else if (message_type == 0x42) {
+                DispatchTradeMessage<TradeBreakMsg>(pool, packet);  // default seq_num = 0
+            } else if (message_type == 0x58) {
+                DispatchOfficialPrice(pool, packet, seq_num);
+            } else if (message_type == 0x59) {
+                DispatchOfficialPrice(pool, packet);  // default seq_num = 0
+            }
+        }
+        void WriteToParquet() {}
+        CapturePool pool;
+    };
+
+    auto make_trade = [](uint8_t type, uint8_t flags, uint64_t ts, uint32_t size, int64_t price, int64_t id) {
+        std::vector<uint8_t> b;
+        AppendLE<uint16_t>(b, 38);
+        b.push_back(type);
+        b.push_back(flags);
+        AppendLE<uint64_t>(b, ts);
+        const char sym[8] = {'A', 'A', 'P', 'L', ' ', ' ', ' ', ' '};
+        b.insert(b.end(), sym, sym + 8);
+        AppendLE<uint32_t>(b, size);
+        AppendLE<int64_t>(b, price);
+        AppendLE<int64_t>(b, id);
+        return b;
+    };
+    auto make_official = [](uint8_t type, uint8_t price_type, uint64_t ts, int64_t price) {
+        std::vector<uint8_t> b;
+        AppendLE<uint16_t>(b, 26);
+        b.push_back(type);
+        b.push_back(price_type);
+        AppendLE<uint64_t>(b, ts);
+        const char sym[8] = {'M', 'S', 'F', 'T', ' ', ' ', ' ', ' '};
+        b.insert(b.end(), sym, sym + 8);
+        AppendLE<int64_t>(b, price);
+        return b;
+    };
+
+    DispatchTestProcessor proc;
+    proc.ProcessPacket(AsBytes(MakeSystemEventBlock('R')));
+    proc.ProcessPacket(AsBytes(make_trade(0x54, 0x80, 1000, 100, 1502500, 77)));
+    proc.ProcessPacket(AsBytes(make_trade(0x42, 0x40, 2000, 50, 1502500, 77)));
+    proc.ProcessPacket(AsBytes(make_official(0x58, 0x51, 3000, 3100000)));
+    proc.ProcessPacket(AsBytes(make_official(0x59, 0x4D, 4000, 3110000)));
+    proc.ProcessPacket(AsBytes(MakeBlock(0x54, 20)));
+    proc.ProcessPacket(AsBytes(MakeBlock(0x58, 12)));
+
+    EXPECT_EQ(proc.TruncatedMessageCount(), 2u);
+
+    ASSERT_EQ(proc.pool.trades.size(), 1u);
+    EXPECT_EQ(proc.pool.trades[0].seq_num, 2u);
+    EXPECT_EQ(proc.pool.trades[0].trade_id, 77);
+    EXPECT_EQ(proc.pool.trades[0].session, 1u);
+
+    ASSERT_EQ(proc.pool.breaks.size(), 1u);
+    EXPECT_EQ(proc.pool.breaks[0].seq_num, 0u);
+    EXPECT_EQ(proc.pool.breaks[0].size, 50u);
+
+    ASSERT_EQ(proc.pool.officials.size(), 2u);
+    EXPECT_EQ(proc.pool.officials[0].seq_num, 4u);
+    EXPECT_EQ(proc.pool.officials[0].price, 3100000);
+    EXPECT_EQ(proc.pool.officials[1].seq_num, 0u);
+    EXPECT_EQ(proc.pool.officials[1].price, 3110000);
+}

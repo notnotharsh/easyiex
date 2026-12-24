@@ -76,6 +76,55 @@ TEST(TableBuilders, TradeReportAndBreakMultiRowGroupGrowingDict) {
     verify.template operator()<TradeBreakTableBuilder>("builder_breaks");
 }
 
+TEST(TableBuilders, TradeAndOfficialOptionalSeqNumColumn) {
+    TempDir tmp("builder_optional_seq_num");
+    std::vector<std::string> syms{"AAPL"};
+
+    TradeReportTableBuilder(syms, (tmp.path / "empty_tr.parquet").string(), 2, true).Close();
+    TradeBreakTableBuilder(syms, (tmp.path / "empty_tb.parquet").string(), 2, true).Close();
+    OfficialPriceTableBuilder(syms, (tmp.path / "empty_op.parquet").string(), 2, true).Close();
+    EXPECT_TRUE(std::filesystem::is_empty(tmp.path));
+
+    auto verify_trade = [&]<typename BuilderT>(const std::string& filename, uint64_t seq0, uint64_t seq1) {
+        std::vector<std::string> local_syms{"AAPL"};
+        const auto path = tmp.path / filename;
+        BuilderT b(local_syms, path.string(), /*flush_threshold=*/1, /*include_seq_num=*/true);
+        b.AddRow({100, 0, 50, 1502500, 9001, 0x00, 1, seq0});
+        local_syms.push_back("MSFT");
+        b.AddRow({200, 1, 75, 3102600, 9002, 0x80, 2, seq1});
+        b.Close();
+        b.Close();
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 2);
+        ASSERT_EQ(table->num_rows(), 2);
+        ExpectSchema(*table->schema(),
+                     {"seq_num", "timestamp", "symbol", "size", "price", "trade_id", "sale_condition_flags", "session"},
+                     {Type::UINT64, Type::UINT64, Type::STRING, Type::UINT32, Type::INT64, Type::INT64, Type::UINT8,
+                      Type::UINT8});
+        ExpectDeepTradeRow(*table, 0, seq0, 100, "AAPL", 50, 1502500, 9001, 0x00, 1);
+        ExpectDeepTradeRow(*table, 1, seq1, 200, "MSFT", 75, 3102600, 9002, 0x80, 2);
+    };
+    verify_trade.template operator()<TradeReportTableBuilder>("trades_seq.parquet", 41, 42);
+    verify_trade.template operator()<TradeBreakTableBuilder>("breaks_seq.parquet", 51, 52);
+
+    {
+        const auto path = tmp.path / "official_seq.parquet";
+        OfficialPriceTableBuilder b(syms, path.string(), /*flush_threshold=*/1, /*include_seq_num=*/true);
+        b.AddRow({400, 0, 0x51, 1500000, 1, 61});
+        syms.push_back("MSFT");
+        b.AddRow({500, 1, 0x4D, 3100000, 2, std::numeric_limits<uint64_t>::max()});
+        b.Close();
+        b.Close();
+        auto [table, rgs] = ReadParquet(path);
+        EXPECT_EQ(rgs, 2);
+        ASSERT_EQ(table->num_rows(), 2);
+        ExpectSchema(*table->schema(), {"seq_num", "timestamp", "symbol", "price_type", "price", "session"},
+                     {Type::UINT64, Type::UINT64, Type::STRING, Type::UINT8, Type::INT64, Type::UINT8});
+        ExpectDeepOfficialRow(*table, 0, 61, 400, "AAPL", 0x51, 1500000, 1);
+        ExpectDeepOfficialRow(*table, 1, std::numeric_limits<uint64_t>::max(), 500, "MSFT", 0x4D, 3100000, 2);
+    }
+}
+
 TEST(TableBuilders, OfficialPriceMultiRowGroupGrowingDictAndSchema) {
     TempDir tmp("builder_official");
     const auto path = tmp.path / "official.parquet";

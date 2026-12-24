@@ -1,12 +1,14 @@
 #include "persistence/trade_break_table_builder.h"
 
-TradeBreakTableBuilder::TradeBreakTableBuilder(
-    const std::vector<std::string>& ids_to_symbols,
-    const std::string& filename,
-    size_t flush_threshold)
-    : TableBuilderBase(ids_to_symbols, filename, flush_threshold) {}
+TradeBreakTableBuilder::TradeBreakTableBuilder(const std::vector<std::string>& ids_to_symbols,
+                                               const std::string& filename, size_t flush_threshold,
+                                               bool include_seq_num)
+    : TableBuilderBase(ids_to_symbols, filename, flush_threshold, include_seq_num) {
+    schema_ = MaybeWithSeqNum(schema_);
+}
 
 void TradeBreakTableBuilder::AddRow(const TradeBreak& row) {
+    AppendSeqNum(row.seq_num);
     PARQUET_THROW_NOT_OK(timestamps_builder_.Append(row.timestamp));
     PARQUET_THROW_NOT_OK(symbol_ids_builder_.Append(row.symbol_id));
     PARQUET_THROW_NOT_OK(sizes_builder_.Append(row.size));
@@ -30,7 +32,8 @@ void TradeBreakTableBuilder::Flush() {
     PARQUET_THROW_NOT_OK(sale_condition_flags_builder_.Finish(&sale_condition_flags));
     PARQUET_THROW_NOT_OK(session_builder_.Finish(&session));
 
-    auto table = arrow::Table::Make(schema_, {timestamps, BuildSymbolColumn(symbol_ids), sizes, prices, trade_ids, sale_condition_flags, session});
+    auto table = arrow::Table::Make(schema_, WithSeqNumColumn({timestamps, BuildSymbolColumn(symbol_ids), sizes, prices,
+                                                               trade_ids, sale_condition_flags, session}));
     PARQUET_THROW_NOT_OK(writer_->WriteTable(*table, row_count_));
     row_count_ = 0;
 }

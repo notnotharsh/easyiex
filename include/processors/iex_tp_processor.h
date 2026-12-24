@@ -168,7 +168,7 @@ protected:
     }
 
     template <typename MsgT, typename PoolT>
-    void DispatchTradeMessage(PoolT& pool, std::span<const std::byte> packet) {
+    void DispatchTradeMessage(PoolT& pool, std::span<const std::byte> packet, uint64_t seq_num = 0) {
         if (packet.size() < kMinTradeMessageLength) {
             RecordTruncatedMessage();
             return;
@@ -182,11 +182,12 @@ protected:
                                       .trade_id = ReadLittleEndian<int64_t>(packet, 32),
                                       .sale_condition_flags = ReadLittleEndian<uint8_t>(packet, 3),
                                       .session = SessionCode(),
+                                      .seq_num = seq_num,
                                   });
     }
 
     template <typename PoolT>
-    void DispatchOfficialPrice(PoolT& pool, std::span<const std::byte> packet) {
+    void DispatchOfficialPrice(PoolT& pool, std::span<const std::byte> packet, uint64_t seq_num = 0) {
         if (packet.size() < kMinOfficialPriceLength) {
             RecordTruncatedMessage();
             return;
@@ -198,6 +199,7 @@ protected:
                                       .price_type = ReadLittleEndian<uint8_t>(packet, 3),
                                       .price = ReadLittleEndian<int64_t>(packet, 20),
                                       .session = SessionCode(),
+                                      .seq_num = seq_num,
                                   });
     }
 
