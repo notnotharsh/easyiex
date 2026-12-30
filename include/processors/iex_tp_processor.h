@@ -100,27 +100,39 @@ struct ShardMapTable {
 template <typename PoolT>
 ShardMapTable(std::string_view, const PoolT&) -> ShardMapTable<PoolT>;
 
-template <typename... Pools>
-void WriteShardMapFile(const std::string& output_dir, ShardMapTable<Pools>... tables) {
+template <typename WriteTablesFn>
+void WriteShardMapStream(const std::string& output_dir, WriteTablesFn&& write_tables) {
     const std::string path = output_dir + "/shard_map.json";
     std::ofstream f(path);
     f << "{";
     bool first_table = true;
-    auto write_table = [&](const auto& table) {
-        f << (first_table ? "\n" : ",\n") << "  \"" << table.name << "\": {";
+    auto emit_table = [&](std::string_view name, auto&& for_each_entry) {
+        f << (first_table ? "\n" : ",\n") << "  \"" << name << "\": {";
         bool first_sym = true;
-        table.pool.ForEachWorker([&](int shard, const auto& worker) {
-            for (const auto& sym : worker.Symbols()) {
-                f << (first_sym ? "\n" : ",\n") << "    \"" << EscapeJsonString(sym) << "\": " << shard;
-                first_sym = false;
-            }
+        for_each_entry([&](int shard, std::string_view sym) {
+            f << (first_sym ? "\n" : ",\n") << "    \"" << EscapeJsonString(sym) << "\": " << shard;
+            first_sym = false;
         });
         f << "\n  }";
         first_table = false;
     };
-    (write_table(tables), ...);
+    write_tables(emit_table);
     f << "\n}\n";
     if (!f) throw std::runtime_error("failed to write shard map: " + path);
+}
+
+template <typename... Pools>
+void WriteShardMapFile(const std::string& output_dir, ShardMapTable<Pools>... tables) {
+    WriteShardMapStream(output_dir, [&](auto& emit_table) {
+        (emit_table(tables.name,
+                    [&](auto&& emit) {
+                        tables.pool.ForEachWorker([&](int shard, const auto& worker) {
+                            for (const auto& sym : worker.Symbols())
+                                emit(shard, sym);
+                        });
+                    }),
+         ...);
+    });
 }
 
 template <typename Derived>

@@ -20,12 +20,17 @@ class WorkerPool {
     static constexpr uint32_t kSeqStep = 2u;
 
 public:
-    explicit WorkerPool(std::string base_path, int n_workers = std::max(1u, std::thread::hardware_concurrency())) {
+    static int DefaultWorkerCount() noexcept {
+        return static_cast<int>(std::max(1u, std::thread::hardware_concurrency()));
+    }
+
+    template <typename... WorkerArgs>
+    explicit WorkerPool(std::string base_path, int n_workers = DefaultWorkerCount(), const WorkerArgs&... worker_args) {
         const size_t count = static_cast<size_t>(std::max(1, n_workers));
         shards_.reserve(count);
         shard_mask_ = (count & (count - 1)) == 0 ? (count - 1) : 0;
         for (size_t i = 0; i < count; ++i)
-            shards_.push_back(std::make_unique<Shard>(static_cast<int>(i), base_path));
+            shards_.push_back(std::make_unique<Shard>(static_cast<int>(i), base_path, worker_args...));
     }
 
     ~WorkerPool() { Close(); }
@@ -86,7 +91,9 @@ private:
         alignas(64) std::array<MsgT, kBatchSize> prod_buf{};
         size_t prod_count = 0;
         bool started = false;
-        Shard(int idx, const std::string& base_path) : worker(idx, base_path) {}
+        template <typename... WorkerArgs>
+        Shard(int idx, const std::string& base_path, const WorkerArgs&... worker_args)
+            : worker(idx, base_path, worker_args...) {}
     };
 
     static void StartShard(Shard& s) {

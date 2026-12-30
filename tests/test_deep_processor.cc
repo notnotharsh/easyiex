@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <span>
 #include <sstream>
 #include <string>
@@ -214,35 +215,39 @@ TEST(DeepProcessorTest, ParsesDeepPcapWithSessionsTradesBreaksOfficialPricesAndS
     ASSERT_TRUE(fs::exists(out_dir / "breaks"));
     ASSERT_TRUE(fs::exists(out_dir / "official_prices"));
     ASSERT_TRUE(fs::exists(out_dir / "price_level_updates"));
+    ASSERT_TRUE(fs::exists(out_dir / "book_l2"));
 
     const auto trades = ReadSingleShard(out_dir / "trades");
     ASSERT_NE(trades, nullptr);
-    test_helpers::ExpectSchema(*trades->schema(),
-                               {"timestamp", "symbol", "size", "price", "trade_id", "sale_condition_flags", "session"},
-                               {arrow::Type::UINT64, arrow::Type::STRING, arrow::Type::UINT32, arrow::Type::INT64,
-                                arrow::Type::INT64, arrow::Type::UINT8, arrow::Type::UINT8});
+    test_helpers::ExpectSchema(
+        *trades->schema(),
+        {"seq_num", "timestamp", "symbol", "size", "price", "trade_id", "sale_condition_flags", "session"},
+        {arrow::Type::UINT64, arrow::Type::UINT64, arrow::Type::STRING, arrow::Type::UINT32, arrow::Type::INT64,
+         arrow::Type::INT64, arrow::Type::UINT8, arrow::Type::UINT8});
     ASSERT_EQ(trades->num_rows(), 3);
-    test_helpers::ExpectTradeRow(*trades, 0, kTs0 + 10, "AAPL", 50, 1500000, 1001, 0x00, kSessionPreMarket);
-    test_helpers::ExpectTradeRow(*trades, 1, kTs0 + 50, "AAPL", 100, 1503000, 1002, 0x80, kSessionRegular);
-    test_helpers::ExpectTradeRow(*trades, 2, kTs0 + 90, "AAPL", 25, 1504000, 1003, 0x01, kSessionPostMarket);
+    test_helpers::ExpectDeepTradeRow(*trades, 0, 2, kTs0 + 10, "AAPL", 50, 1500000, 1001, 0x00, kSessionPreMarket);
+    test_helpers::ExpectDeepTradeRow(*trades, 1, 6, kTs0 + 50, "AAPL", 100, 1503000, 1002, 0x80, kSessionRegular);
+    test_helpers::ExpectDeepTradeRow(*trades, 2, 10, kTs0 + 90, "AAPL", 25, 1504000, 1003, 0x01, kSessionPostMarket);
 
     const auto breaks = ReadSingleShard(out_dir / "breaks");
     ASSERT_NE(breaks, nullptr);
-    test_helpers::ExpectSchema(*breaks->schema(),
-                               {"timestamp", "symbol", "size", "price", "trade_id", "sale_condition_flags", "session"},
-                               {arrow::Type::UINT64, arrow::Type::STRING, arrow::Type::UINT32, arrow::Type::INT64,
-                                arrow::Type::INT64, arrow::Type::UINT8, arrow::Type::UINT8});
+    test_helpers::ExpectSchema(
+        *breaks->schema(),
+        {"seq_num", "timestamp", "symbol", "size", "price", "trade_id", "sale_condition_flags", "session"},
+        {arrow::Type::UINT64, arrow::Type::UINT64, arrow::Type::STRING, arrow::Type::UINT32, arrow::Type::INT64,
+         arrow::Type::INT64, arrow::Type::UINT8, arrow::Type::UINT8});
     ASSERT_EQ(breaks->num_rows(), 1);
-    test_helpers::ExpectTradeRow(*breaks, 0, kTs0 + 60, "AAPL", 100, 1503000, 1002, 0x40, kSessionRegular);
+    test_helpers::ExpectDeepTradeRow(*breaks, 0, 7, kTs0 + 60, "AAPL", 100, 1503000, 1002, 0x40, kSessionRegular);
 
     const auto official = ReadSingleShard(out_dir / "official_prices");
     ASSERT_NE(official, nullptr);
-    test_helpers::ExpectSchema(
-        *official->schema(), {"timestamp", "symbol", "price_type", "price", "session"},
-        {arrow::Type::UINT64, arrow::Type::STRING, arrow::Type::UINT8, arrow::Type::INT64, arrow::Type::UINT8});
+    test_helpers::ExpectSchema(*official->schema(),
+                               {"seq_num", "timestamp", "symbol", "price_type", "price", "session"},
+                               {arrow::Type::UINT64, arrow::Type::UINT64, arrow::Type::STRING, arrow::Type::UINT8,
+                                arrow::Type::INT64, arrow::Type::UINT8});
     ASSERT_EQ(official->num_rows(), 2);
-    test_helpers::ExpectOfficialRow(*official, 0, kTs0 + 70, "AAPL", 'Q', 1501000, kSessionRegular);
-    test_helpers::ExpectOfficialRow(*official, 1, kTs0 + 100, "AAPL", 'M', 1504500, kSessionPostMarket);
+    test_helpers::ExpectDeepOfficialRow(*official, 0, 8, kTs0 + 70, "AAPL", 'Q', 1501000, kSessionRegular);
+    test_helpers::ExpectDeepOfficialRow(*official, 1, 11, kTs0 + 100, "AAPL", 'M', 1504500, kSessionPostMarket);
 
     const auto deltas = ReadSingleShard(out_dir / "price_level_updates");
     ASSERT_NE(deltas, nullptr);
@@ -254,12 +259,22 @@ TEST(DeepProcessorTest, ParsesDeepPcapWithSessionsTradesBreaksOfficialPricesAndS
     test_helpers::ExpectPriceLevelRow(*deltas, 0, 4, kTs0 + 30, "AAPL", 0, 1502500, 200, 0x01, kSessionRegular);
     test_helpers::ExpectPriceLevelRow(*deltas, 1, 5, kTs0 + 40, "AAPL", 1, 1503500, 300, 0x01, kSessionRegular);
 
+    const auto book = ReadSingleShard(out_dir / "book_l2");
+    ASSERT_NE(book, nullptr);
+    ASSERT_EQ(book->num_columns(), 44);  // default depth 10
+    ASSERT_EQ(book->num_rows(), 2);
+    const std::vector<PriceLevel> expected_bids{{1502500, 200}};
+    const std::vector<PriceLevel> expected_asks{{1503500, 300}};
+    test_helpers::ExpectBookL2Row(*book, 0, 10, 4, kTs0 + 30, "AAPL", expected_bids, {}, kSessionRegular);
+    test_helpers::ExpectBookL2Row(*book, 1, 10, 5, kTs0 + 40, "AAPL", expected_bids, expected_asks, kSessionRegular);
+
     const std::string shard_map = ReadFile(out_dir / "shard_map.json");
     EXPECT_EQ(shard_map.find("\"quotes\""), std::string::npos) << shard_map;
     EXPECT_NE(shard_map.find("\"trades\""), std::string::npos) << shard_map;
     EXPECT_NE(shard_map.find("\"breaks\""), std::string::npos) << shard_map;
     EXPECT_NE(shard_map.find("\"official_prices\""), std::string::npos) << shard_map;
     EXPECT_NE(shard_map.find("\"price_level_updates\""), std::string::npos) << shard_map;
+    EXPECT_NE(shard_map.find("\"book_l2\""), std::string::npos) << shard_map;
     EXPECT_NE(shard_map.find("\"AAPL\""), std::string::npos) << shard_map;
 }
 
@@ -287,16 +302,104 @@ TEST(DeepProcessorTest, WriteDeltasFalseSkipsPriceLevelUpdatesOutputAndShardMap)
 
     const fs::path out_dir = out_root / "deep_no_deltas";
     EXPECT_FALSE(fs::exists(out_dir / "price_level_updates"));
+    const auto book = ReadSingleShard(out_dir / "book_l2");
+    ASSERT_NE(book, nullptr);
+    ASSERT_EQ(book->num_rows(), 1);
+    const std::vector<PriceLevel> expected_bids{{1502500, 200}};
+    test_helpers::ExpectBookL2Row(*book, 0, 10, 2, kTs0 + 10, "AAPL", expected_bids, {}, kSessionRegular);
+
     const auto trades = ReadSingleShard(out_dir / "trades");
     ASSERT_NE(trades, nullptr);
     ASSERT_EQ(trades->num_rows(), 1);
-    test_helpers::ExpectTradeRow(*trades, 0, kTs0 + 30, "MSFT", 100, 3105000, 5001, 0x80, kSessionRegular);
+    test_helpers::ExpectDeepTradeRow(*trades, 0, 4, kTs0 + 30, "MSFT", 100, 3105000, 5001, 0x80, kSessionRegular);
 
     const std::string shard_map = ReadFile(out_dir / "shard_map.json");
     EXPECT_EQ(shard_map.find("\"price_level_updates\""), std::string::npos) << shard_map;
+    EXPECT_NE(shard_map.find("\"book_l2\""), std::string::npos) << shard_map;
     EXPECT_NE(shard_map.find("\"trades\""), std::string::npos) << shard_map;
     EXPECT_NE(shard_map.find("\"breaks\""), std::string::npos) << shard_map;
     EXPECT_NE(shard_map.find("\"official_prices\""), std::string::npos) << shard_map;
+}
+
+TEST(DeepProcessorTest, BookDepthControlsBookL2AndZeroDisablesIt) {
+    constexpr uint64_t kTs0 = 1507209000000000000ULL;
+    const std::vector<std::vector<uint8_t>> blocks = {
+        MakeSystemEventBlock('R', kTs0),
+        MakePriceLevelBlock('8', 0x00, kTs0 + 10, "AAPL", 100, 1500000),
+        MakePriceLevelBlock('8', 0x01, kTs0 + 20, "AAPL", 200, 1501000),
+        MakePriceLevelBlock('8', 0x01, kTs0 + 30, "AAPL", 300, 1499000),  // below depth 2 -> deduped
+        MakePriceLevelBlock('5', 0x01, kTs0 + 40, "AAPL", 150, 1502000),
+        MakeTradeBlock('T', 0x00, kTs0 + 50, "MSFT", 50, 4100000, 9001),
+    };
+
+    // Custom depth = 2.
+    {
+        test_helpers::TempDir tmp("deep_depth_2");
+        const fs::path pcap_path = tmp.path / "depth2.pcap";
+        WriteDeepPcap(pcap_path, blocks);
+
+        DeepProcessor proc(pcap_path.string(), (tmp.path / "out").string(), DeepOptions{.book_depth = 2});
+        ASSERT_NO_THROW(proc.InitialPass());
+
+        const fs::path out_dir = tmp.path / "out" / "depth2";
+        const auto book = ReadSingleShard(out_dir / "book_l2");
+        ASSERT_NE(book, nullptr);
+        ASSERT_EQ(book->num_columns(), 12);
+        ASSERT_EQ(book->num_rows(), 2);
+        const std::vector<PriceLevel> bids{{1501000, 200}, {1500000, 100}};
+        const std::vector<PriceLevel> asks{{1502000, 150}};
+        test_helpers::ExpectBookL2Row(*book, 0, 2, 3, kTs0 + 20, "AAPL", bids, {}, kSessionRegular);
+        test_helpers::ExpectBookL2Row(*book, 1, 2, 5, kTs0 + 40, "AAPL", bids, asks, kSessionRegular);
+
+        const auto deltas = ReadSingleShard(out_dir / "price_level_updates");
+        ASSERT_NE(deltas, nullptr);
+        EXPECT_EQ(deltas->num_rows(), 4);
+    }
+
+    // book_depth = 0 disables book_l2 while keeping price_level_updates.
+    {
+        test_helpers::TempDir tmp("deep_depth_0");
+        const fs::path pcap_path = tmp.path / "depth0.pcap";
+        WriteDeepPcap(pcap_path, blocks);
+
+        DeepProcessor proc(pcap_path.string(), (tmp.path / "out").string(), DeepOptions{.book_depth = 0});
+        ASSERT_NO_THROW(proc.InitialPass());
+
+        const fs::path out_dir = tmp.path / "out" / "depth0";
+        EXPECT_FALSE(fs::exists(out_dir / "book_l2"));
+        const auto deltas = ReadSingleShard(out_dir / "price_level_updates");
+        ASSERT_NE(deltas, nullptr);
+        EXPECT_EQ(deltas->num_rows(), 4);
+        const std::string shard_map = ReadFile(out_dir / "shard_map.json");
+        EXPECT_EQ(shard_map.find("\"book_l2\""), std::string::npos) << shard_map;
+        EXPECT_NE(shard_map.find("\"price_level_updates\""), std::string::npos) << shard_map;
+    }
+
+    // Both disabled skips both L2 outputs while still firing handler/counts and writing trades.
+    {
+        test_helpers::TempDir tmp("deep_both_off");
+        const fs::path pcap_path = tmp.path / "both_off.pcap";
+        WriteDeepPcap(pcap_path, blocks);
+
+        DeepProcessor proc(pcap_path.string(), (tmp.path / "out").string(),
+                           DeepOptions{.write_deltas = false, .book_depth = 0});
+        size_t handler_calls = 0;
+        proc.SetPriceLevelHandler([&](const PriceLevelUpdateMsg&) { ++handler_calls; });
+        ASSERT_NO_THROW(proc.InitialPass());
+
+        EXPECT_EQ(proc.PriceLevelUpdateCount(), 4u);
+        EXPECT_EQ(handler_calls, 4u);
+
+        const fs::path out_dir = tmp.path / "out" / "both_off";
+        EXPECT_FALSE(fs::exists(out_dir / "book_l2"));
+        EXPECT_FALSE(fs::exists(out_dir / "price_level_updates"));
+        const auto trades = ReadSingleShard(out_dir / "trades");
+        ASSERT_NE(trades, nullptr);
+        ASSERT_EQ(trades->num_rows(), 1);
+        const std::string shard_map = ReadFile(out_dir / "shard_map.json");
+        EXPECT_EQ(shard_map.find("\"book_l2\""), std::string::npos) << shard_map;
+        EXPECT_EQ(shard_map.find("\"price_level_updates\""), std::string::npos) << shard_map;
+    }
 }
 
 TEST(DeepProcessorTest, SkipsKnownDeepAdminTypesAndDecodesPriceLevelsWithoutUnknownCounts) {
@@ -315,7 +418,7 @@ TEST(DeepProcessorTest, SkipsKnownDeepAdminTypesAndDecodesPriceLevelsWithoutUnkn
     EXPECT_EQ(proc.TruncatedMessageCount(), 0u);
 
     const fs::path out_dir = tmp.path / "deep_skipped";
-    for (const char* subdir : {"trades", "breaks", "official_prices"}) {
+    for (const char* subdir : {"trades", "breaks", "official_prices", "book_l2"}) {
         EXPECT_TRUE(ListParquetFiles(out_dir / subdir).empty()) << subdir;
     }
 }
@@ -472,17 +575,20 @@ TEST(DeepProcessorTest, HandlesTruncatedAndGrownMessagesSafely) {
     const auto trades = ReadSingleShard(out_dir / "trades");
     ASSERT_NE(trades, nullptr);
     ASSERT_EQ(trades->num_rows(), 1);
-    test_helpers::ExpectTradeRow(*trades, 0, 1000, "MSFT", 75, 3102500, 42, 0x80, kSessionRegular);
+    test_helpers::ExpectDeepTradeRow(*trades, 0, decoded_updates[1].seq_num + 1, 1000, "MSFT", 75, 3102500, 42, 0x80,
+                                     kSessionRegular);
 
     const auto breaks = ReadSingleShard(out_dir / "breaks");
     ASSERT_NE(breaks, nullptr);
     ASSERT_EQ(breaks->num_rows(), 1);
-    test_helpers::ExpectTradeRow(*breaks, 0, 1100, "MSFT", 75, 3102500, 42, 0x00, kSessionRegular);
+    test_helpers::ExpectDeepTradeRow(*breaks, 0, decoded_updates[1].seq_num + 2, 1100, "MSFT", 75, 3102500, 42, 0x00,
+                                     kSessionRegular);
 
     const auto official = ReadSingleShard(out_dir / "official_prices");
     ASSERT_NE(official, nullptr);
     ASSERT_EQ(official->num_rows(), 1);
-    test_helpers::ExpectOfficialRow(*official, 0, 1200, "MSFT", 'Q', 3100000, kSessionRegular);
+    test_helpers::ExpectDeepOfficialRow(*official, 0, decoded_updates[1].seq_num + 3, 1200, "MSFT", 'Q', 3100000,
+                                        kSessionRegular);
 
     const auto deltas = ReadSingleShard(out_dir / "price_level_updates");
     ASSERT_NE(deltas, nullptr);
@@ -491,30 +597,58 @@ TEST(DeepProcessorTest, HandlesTruncatedAndGrownMessagesSafely) {
                                       kSessionRegular);
     test_helpers::ExpectPriceLevelRow(*deltas, 1, decoded_updates[1].seq_num, 950, "MSFT", 1, 3103000, 0, 0x01,
                                       kSessionRegular);
+
+    const auto book = ReadSingleShard(out_dir / "book_l2");
+    ASSERT_NE(book, nullptr);
+    ASSERT_EQ(book->num_rows(), 1);
+    const std::vector<PriceLevel> expected_bids{{3102000, 500}};
+    test_helpers::ExpectBookL2Row(*book, 0, 10, decoded_updates[1].seq_num, 950, "MSFT", expected_bids, {},
+                                  kSessionRegular);
 }
 
-TEST(DeepProcessorTest, PriceLevelUpdateWorkerWritesShardsAndEmptyCloseCreatesNoFile) {
-    auto encode_ticker = [](const char* s) {
-        uint64_t raw = 0;
-        for (int i = 0; i < 8; ++i)
-            raw |= static_cast<uint64_t>(static_cast<uint8_t>(s[i])) << (8 * i);
-        return static_cast<int64_t>(raw);
+TEST(DeepProcessorTest, MultiSymbolUnifiedShardCoLocationAcrossAllTables) {
+    test_helpers::TempDir tmp("deep_multi_sym");
+    const fs::path pcap_path = tmp.path / "multi.pcap";
+    const fs::path out_root = tmp.path / "out";
+    constexpr uint64_t kTs0 = 1507209000000000000ULL;
+
+    const std::vector<std::string> syms{"AAPL", "MSFT", "GOOG", "NVDA", "SPY", "QQQ"};
+    std::vector<std::vector<uint8_t>> blocks{MakeSystemEventBlock('R', kTs0)};
+    uint64_t ts = kTs0 + 1;
+    for (const auto& s : syms) {
+        blocks.push_back(MakePriceLevelBlock('8', 0x01, ts++, s, 100, 1000000));
+        blocks.push_back(MakePriceLevelBlock('5', 0x01, ts++, s, 200, 1001000));
+        blocks.push_back(MakeTradeBlock('T', 0x00, ts++, s, 50, 1000500, 100));
+        blocks.push_back(MakeTradeBlock('B', 0x00, ts++, s, 50, 1000500, 100));
+        blocks.push_back(MakeOfficialPriceBlock('Q', ts++, s, 1000000));
+    }
+    WriteDeepPcap(pcap_path, blocks);
+
+    DeepProcessor proc(pcap_path.string(), out_root.string(), DeepOptions{.write_deltas = true, .book_depth = 3});
+    ASSERT_NO_THROW(proc.InitialPass());
+
+    const fs::path out_dir = out_root / "multi";
+    auto collect_shards = [&](const std::string& table) {
+        std::map<std::string, int> sym_to_shard;
+        const std::string prefix = table + "_";
+        for (const auto& entry : ListParquetFiles(out_dir / table)) {
+            const std::string stem = entry.stem().string();
+            const int shard_idx = std::stoi(stem.substr(prefix.size()));
+            auto [tbl, rgs] = test_helpers::ReadParquet(entry);
+            EXPECT_GT(rgs, 0);
+            auto col = test_helpers::ColumnAs<arrow::StringArray>(*tbl, "symbol");
+            for (int64_t r = 0; r < col->length(); ++r) {
+                const std::string sym = col->GetString(r);
+                auto [it, inserted] = sym_to_shard.emplace(sym, shard_idx);
+                if (!inserted) EXPECT_EQ(it->second, shard_idx) << table << " " << sym;
+            }
+        }
+        return sym_to_shard;
     };
 
-    test_helpers::TempDir tmp("worker_price_level");
-    PriceLevelUpdateWorker empty_worker(0, (tmp.path / "empty_").string());
-    empty_worker.Close();
-    EXPECT_TRUE(fs::is_empty(tmp.path));
-
-    PriceLevelUpdateWorker w(2, (tmp.path / "plu_").string());
-    w.Process({10, 1001, encode_ticker("AAPL    "), 1502500, 200, BookSide::Buy, 0x00, kSessionRegular});
-    w.Process({11, 1002, encode_ticker("BRK-B   "), 3500500, 0, BookSide::Sell, 0x01, kSessionPostMarket});
-    w.Close();
-
-    EXPECT_EQ(w.Symbols(), (std::vector<std::string>{"AAPL", "BRK-B"}));
-    auto [table, rgs] = test_helpers::ReadParquet(tmp.path / "plu_2.parquet");
-    EXPECT_EQ(rgs, 1);
-    ASSERT_EQ(table->num_rows(), 2);
-    test_helpers::ExpectPriceLevelRow(*table, 0, 10, 1001, "AAPL", 0, 1502500, 200, 0x00, kSessionRegular);
-    test_helpers::ExpectPriceLevelRow(*table, 1, 11, 1002, "BRK-B", 1, 3500500, 0, 0x01, kSessionPostMarket);
+    const auto trade_shards = collect_shards("trades");
+    ASSERT_EQ(trade_shards.size(), syms.size());
+    for (const char* table : {"breaks", "official_prices", "price_level_updates", "book_l2"}) {
+        EXPECT_EQ(collect_shards(table), trade_shards) << table;
+    }
 }

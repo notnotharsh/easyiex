@@ -264,6 +264,7 @@ TEST(CliE2ETest, HelpFlagsPrintUsageAndExitZero) {
         EXPECT_TRUE(res.stderr_output.empty()) << flag << ": " << res.stderr_output;
         EXPECT_NE(res.stdout_output.find("Usage:"), std::string::npos) << flag << ": " << res.stdout_output;
         EXPECT_NE(res.stdout_output.find("--feed"), std::string::npos) << flag << ": " << res.stdout_output;
+        EXPECT_NE(res.stdout_output.find("--book-depth"), std::string::npos) << flag << ": " << res.stdout_output;
         EXPECT_NE(res.stdout_output.find("--no-deltas"), std::string::npos) << flag << ": " << res.stdout_output;
         EXPECT_NE(res.stdout_output.find(EASYIEX_MAIN_BIN), std::string::npos) << flag << ": " << res.stdout_output;
     }
@@ -280,6 +281,16 @@ TEST(CliE2ETest, InvalidFeedArgsAndUnknownFlagsExitTwo) {
         {"--unknown", "a.pcap"},
         {"--no-deltas"},
         {"--no-deltas=true", "a.pcap"},
+        {"--book-depth"},
+        {"--book-depth", "10"},
+        {"--book-depth", "-1", "a.pcap"},
+        {"--book-depth=-1", "a.pcap"},
+        {"--book-depth=", "a.pcap"},
+        {"--book-depth", "abc", "a.pcap"},
+        {"--book-depth=10x", "a.pcap"},
+        {"--book-depth", "+5", "a.pcap"},
+        {"--book-depth=99999999999999999999999999999", "a.pcap"},
+        {"a.pcap", "--book-depth"},
         {"a.pcap", "--feed"},
     };
     for (const auto& args : bad_invocations) {
@@ -387,27 +398,79 @@ TEST(CliE2ETest, FeedFlagOverridesAutoDetectionAndValidatesProtocolId) {
         const auto trades = ReadSingleShard(out_dir / "trades");
         ASSERT_NE(trades, nullptr);
         ASSERT_EQ(trades->num_rows(), 1);
-        test_helpers::ExpectTradeRow(*trades, 0, kTs0 + 200, "MSFT", 100, 3105000, 777, 0x80, 1);
+        test_helpers::ExpectDeepTradeRow(*trades, 0, 3, kTs0 + 200, "MSFT", 100, 3105000, 777, 0x80, 1);
 
         const auto breaks = ReadSingleShard(out_dir / "breaks");
         ASSERT_NE(breaks, nullptr);
         ASSERT_EQ(breaks->num_rows(), 1);
-        test_helpers::ExpectTradeRow(*breaks, 0, kTs0 + 300, "MSFT", 100, 3105000, 777, 0x00, 1);
+        test_helpers::ExpectDeepTradeRow(*breaks, 0, 4, kTs0 + 300, "MSFT", 100, 3105000, 777, 0x00, 1);
 
         const auto official = ReadSingleShard(out_dir / "official_prices");
         ASSERT_NE(official, nullptr);
         ASSERT_EQ(official->num_rows(), 1);
-        test_helpers::ExpectOfficialRow(*official, 0, kTs0 + 400, "AAPL", 0x51, 1500000, 1);
+        test_helpers::ExpectDeepOfficialRow(*official, 0, 5, kTs0 + 400, "AAPL", 0x51, 1500000, 1);
 
         if (stem == "deep_sample") {
             const auto deltas = ReadSingleShard(out_dir / "price_level_updates");
             ASSERT_NE(deltas, nullptr);
             ASSERT_EQ(deltas->num_rows(), 1);
             test_helpers::ExpectPriceLevelRow(*deltas, 0, 2, kTs0 + 100, "AAPL", 0, 1502500, 200, 0x01, 1);
+
+            const auto book = ReadSingleShard(out_dir / "book_l2");
+            ASSERT_NE(book, nullptr);
+            ASSERT_EQ(book->num_columns(), 44);
+            ASSERT_EQ(book->num_rows(), 1);
+            const std::vector<PriceLevel> expected_bids{{1502500, 200}};
+            test_helpers::ExpectBookL2Row(*book, 0, 10, 2, kTs0 + 100, "AAPL", expected_bids, {}, 1);
         }
     }
 
-    // --no-deltas skips price_level_updates output for DEEP while keeping other tables intact.
+    // --book-depth configures book_l2 schema depth (space and '=' forms, before or after path).
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--book-depth", "2", deep_pcap.string()},
+             {"--book-depth=2", deep_pcap.string()},
+             {deep_pcap.string(), "--book-depth", "2"},
+         }) {
+        fs::remove_all(tmp.path / "output");
+        const ProcessResult res = RunMain(args, tmp.path);
+        ASSERT_TRUE(res.exited) << "terminated by signal " << res.term_signal;
+        EXPECT_EQ(res.exit_code, 0) << "stderr: " << res.stderr_output;
+        EXPECT_TRUE(res.stderr_output.empty()) << res.stderr_output;
+        EXPECT_TRUE(res.stdout_output.empty()) << res.stdout_output;
+
+        const fs::path out_dir = tmp.path / "output" / "deep_sample";
+        const auto book = ReadSingleShard(out_dir / "book_l2");
+        ASSERT_NE(book, nullptr);
+        ASSERT_EQ(book->num_columns(), 12);
+        ASSERT_EQ(book->num_rows(), 1);
+        const std::vector<PriceLevel> expected_bids{{1502500, 200}};
+        test_helpers::ExpectBookL2Row(*book, 0, 2, 2, kTs0 + 100, "AAPL", expected_bids, {}, 1);
+    }
+
+    // --book-depth 0 disables book_l2 output and shard_map entry while keeping price_level_updates.
+    for (const auto& args : std::vector<std::vector<std::string>>{
+             {"--book-depth", "0", deep_pcap.string()},
+             {"--book-depth=0", deep_pcap.string()},
+         }) {
+        fs::remove_all(tmp.path / "output");
+        const ProcessResult res = RunMain(args, tmp.path);
+        ASSERT_TRUE(res.exited) << "terminated by signal " << res.term_signal;
+        EXPECT_EQ(res.exit_code, 0) << "stderr: " << res.stderr_output;
+        EXPECT_TRUE(res.stderr_output.empty()) << res.stderr_output;
+        EXPECT_TRUE(res.stdout_output.empty()) << res.stdout_output;
+
+        const fs::path out_dir = tmp.path / "output" / "deep_sample";
+        EXPECT_FALSE(fs::exists(out_dir / "book_l2"));
+        const auto deltas = ReadSingleShard(out_dir / "price_level_updates");
+        ASSERT_NE(deltas, nullptr);
+        ASSERT_EQ(deltas->num_rows(), 1);
+        std::ifstream sm(out_dir / "shard_map.json");
+        const std::string shard_map((std::istreambuf_iterator<char>(sm)), std::istreambuf_iterator<char>());
+        EXPECT_EQ(shard_map.find("\"book_l2\""), std::string::npos) << shard_map;
+        EXPECT_NE(shard_map.find("\"price_level_updates\""), std::string::npos) << shard_map;
+    }
+
+    // --no-deltas skips price_level_updates output for DEEP while keeping book_l2 and other tables intact.
     for (const auto& args : std::vector<std::vector<std::string>>{
              {"--no-deltas", deep_pcap.string()},
              {deep_pcap.string(), "--no-deltas"},
@@ -422,18 +485,35 @@ TEST(CliE2ETest, FeedFlagOverridesAutoDetectionAndValidatesProtocolId) {
 
         const fs::path out_dir = tmp.path / "output" / "deep_sample";
         EXPECT_FALSE(fs::exists(out_dir / "price_level_updates"));
+        const auto book = ReadSingleShard(out_dir / "book_l2");
+        ASSERT_NE(book, nullptr);
+        ASSERT_EQ(book->num_rows(), 1);
         const auto trades = ReadSingleShard(out_dir / "trades");
         ASSERT_NE(trades, nullptr);
         ASSERT_EQ(trades->num_rows(), 1);
         std::ifstream sm(out_dir / "shard_map.json");
         const std::string shard_map((std::istreambuf_iterator<char>(sm)), std::istreambuf_iterator<char>());
         EXPECT_EQ(shard_map.find("\"price_level_updates\""), std::string::npos) << shard_map;
+        EXPECT_NE(shard_map.find("\"book_l2\""), std::string::npos) << shard_map;
     }
 
-    // --no-deltas is accepted as a no-op on TOPS feeds.
+    // --book-depth 0 --no-deltas skips both L2 outputs while keeping trades/breaks/official_prices.
     {
         fs::remove_all(tmp.path / "output");
-        const ProcessResult res = RunMain({"--feed", "tops", "--no-deltas", legacy_pcap.string()}, tmp.path);
+        const ProcessResult res = RunMain({"--book-depth", "0", "--no-deltas", deep_pcap.string()}, tmp.path);
+        ASSERT_TRUE(res.exited);
+        EXPECT_EQ(res.exit_code, 0) << "stderr: " << res.stderr_output;
+        const fs::path out_dir = tmp.path / "output" / "deep_sample";
+        EXPECT_FALSE(fs::exists(out_dir / "book_l2"));
+        EXPECT_FALSE(fs::exists(out_dir / "price_level_updates"));
+        EXPECT_EQ(ReadSingleShard(out_dir / "trades")->num_rows(), 1);
+    }
+
+    // --no-deltas and --book-depth are accepted as no-ops on TOPS feeds.
+    {
+        fs::remove_all(tmp.path / "output");
+        const ProcessResult res =
+            RunMain({"--feed", "tops", "--no-deltas", "--book-depth", "5", legacy_pcap.string()}, tmp.path);
         ASSERT_TRUE(res.exited);
         EXPECT_EQ(res.exit_code, 0) << "stderr: " << res.stderr_output;
         const auto quotes = ReadSingleShard(tmp.path / "output" / "legacy_tops" / "quotes");

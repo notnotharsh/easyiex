@@ -1,3 +1,5 @@
+#include <charconv>
+#include <cstddef>
 #include <exception>
 #include <iostream>
 #include <optional>
@@ -12,11 +14,20 @@
 namespace {
 
 void PrintUsage(std::ostream& out, std::string_view prog) {
-    out << "Usage: " << prog << " [--feed tops|deep] [--no-deltas] <pcap_file>\n"
+    out << "Usage: " << prog << " [--feed tops|deep] [--book-depth N] [--no-deltas] <pcap_file>\n"
         << "Options:\n"
         << "  --feed <tops|deep>  Override IEX-TP protocol_id auto-detection\n"
+        << "  --book-depth <N>    DEEP book_l2 depth (default 10, 0 disables book_l2)\n"
         << "  --no-deltas         Skip writing DEEP price_level_updates Parquet table\n"
         << "  -h, --help          Show this help message and exit\n";
+}
+
+std::optional<size_t> ParseBookDepth(std::string_view val) noexcept {
+    if (val.empty() || val.front() < '0' || val.front() > '9') return std::nullopt;
+    size_t depth = 0;
+    const auto [ptr, ec] = std::from_chars(val.data(), val.data() + val.size(), depth);
+    if (ec != std::errc{} || ptr != val.data() + val.size()) return std::nullopt;
+    return depth;
 }
 
 }  // namespace
@@ -27,6 +38,7 @@ int main(int argc, char* argv[]) {
     std::optional<IexFeed> feed_override;
     std::optional<std::string> pcap_path;
     bool no_deltas = false;
+    size_t book_depth = 10;
     auto usage_error = [&](std::string_view msg = {}) {
         if (!msg.empty()) std::cerr << prog << ": error: " << msg << '\n';
         PrintUsage(std::cerr, prog);
@@ -41,6 +53,19 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--no-deltas") {
             no_deltas = true;
+        } else if (arg == "--book-depth" || arg.starts_with("--book-depth=")) {
+            std::string_view val;
+            if (arg == "--book-depth") {
+                if (++i >= argc) return usage_error("missing value for --book-depth");
+                val = argv[i];
+            } else {
+                val = arg.substr(13);
+            }
+            const auto parsed = ParseBookDepth(val);
+            if (!parsed) {
+                return usage_error("invalid book depth '" + std::string(val) + "' (expected non-negative integer)");
+            }
+            book_depth = *parsed;
         } else if (arg == "--feed" || arg.starts_with("--feed=")) {
             std::string_view val;
             if (arg == "--feed") {
@@ -69,7 +94,8 @@ int main(int argc, char* argv[]) {
             TopsProcessor tops_processor{*pcap_path};
             tops_processor.InitialPass();
         } else {
-            DeepProcessor deep_processor{*pcap_path, "output", DeepOptions{.write_deltas = !no_deltas}};
+            DeepProcessor deep_processor{*pcap_path, "output",
+                                         DeepOptions{.write_deltas = !no_deltas, .book_depth = book_depth}};
             deep_processor.InitialPass();
         }
     } catch (const std::exception& e) {

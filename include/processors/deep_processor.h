@@ -7,16 +7,11 @@
 #include <string>
 #include <utility>
 
-#include "processors/deep_workers/price_level_update_worker.h"
+#include "processors/deep_workers/deep_shard_worker.h"
 #include "processors/iex_tp_processor.h"
-#include "processors/tops_workers/official_price_worker.h"
-#include "processors/tops_workers/trade_break_worker.h"
-#include "processors/tops_workers/trade_report_worker.h"
 #include "utils/worker_pool.h"
 
-struct DeepOptions {
-    bool write_deltas = true;
-};
+using DeepOptions = DeepShardOptions;
 
 class DeepProcessor : public IexTpProcessor<DeepProcessor> {
 public:
@@ -50,14 +45,14 @@ private:
         AuctionInformationMessage = 0x41
     };
 
+    DeepOptions options_;
     std::string output_dir_;
-    WorkerPool<TradeReportWorker, TradeReportMsg> trade_pool_;
-    WorkerPool<TradeBreakWorker, TradeBreakMsg> break_pool_;
-    WorkerPool<OfficialPriceWorker, OfficialPriceMsg> official_pool_;
-    std::optional<WorkerPool<PriceLevelUpdateWorker, PriceLevelUpdateMsg>> price_level_pool_;
+    WorkerPool<DeepShardWorker, DeepMsg> shard_pool_;
     PriceLevelHandler price_level_handler_;
     uint64_t price_level_update_count_ = 0;
 
+    static std::string SetupDeepDirs(const std::string& pcap_name, const std::string& output_root,
+                                     const DeepOptions& options);
     void ProcessMessage(uint8_t message_type, std::span<const std::byte> packet, uint64_t seq_num);
     void ProcessPriceLevelUpdate(std::span<const std::byte> packet, uint64_t seq_num);
 };

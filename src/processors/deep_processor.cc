@@ -1,20 +1,22 @@
 #include "processors/deep_processor.h"
 
+#include <filesystem>
+
 #include "utils/endian_utils.h"
+
+std::string DeepProcessor::SetupDeepDirs(const std::string& pcap_name, const std::string& output_root,
+                                         const DeepOptions& options) {
+    const std::string dir = SetupOutputDirs(pcap_name, output_root, {"trades", "breaks", "official_prices"});
+    if (options.write_deltas) std::filesystem::create_directories(std::filesystem::path(dir) / "price_level_updates");
+    if (options.book_depth > 0) std::filesystem::create_directories(std::filesystem::path(dir) / "book_l2");
+    return dir;
+}
 
 DeepProcessor::DeepProcessor(std::string pcap_name, std::string output_root, DeepOptions options)
     : IexTpProcessor(pcap_name),
-      output_dir_(
-          options.write_deltas
-              ? SetupOutputDirs(pcap_name, output_root, {"trades", "breaks", "official_prices", "price_level_updates"})
-              : SetupOutputDirs(pcap_name, output_root, {"trades", "breaks", "official_prices"})),
-      trade_pool_(output_dir_ + "/trades/trades_"),
-      break_pool_(output_dir_ + "/breaks/breaks_"),
-      official_pool_(output_dir_ + "/official_prices/official_prices_") {
-    if (options.write_deltas) {
-        price_level_pool_.emplace(output_dir_ + "/price_level_updates/price_level_updates_");
-    }
-}
+      options_(options),
+      output_dir_(SetupDeepDirs(pcap_name, output_root, options_)),
+      shard_pool_(output_dir_, WorkerPool<DeepShardWorker, DeepMsg>::DefaultWorkerCount(), options_) {}
 
 std::optional<PriceLevelUpdateMsg> DeepProcessor::DecodePriceLevelUpdate(std::span<const std::byte> packet,
                                                                          uint64_t seq_num, uint8_t session) noexcept {
@@ -61,13 +63,13 @@ void DeepProcessor::ProcessMessage(uint8_t message_type, std::span<const std::by
             ProcessPriceLevelUpdate(packet, seq_num);
             break;
         case DeepMessageType::TradeReportMessage:
-            DispatchTradeMessage<TradeReportMsg>(trade_pool_, packet);
+            DispatchTradeMessage<TradeReportMsg>(shard_pool_, packet, seq_num);
             break;
         case DeepMessageType::OfficialPriceMessage:
-            DispatchOfficialPrice(official_pool_, packet);
+            DispatchOfficialPrice(shard_pool_, packet, seq_num);
             break;
         case DeepMessageType::TradeBreakMessage:
-            DispatchTradeMessage<TradeBreakMsg>(break_pool_, packet);
+            DispatchTradeMessage<TradeBreakMsg>(shard_pool_, packet, seq_num);
             break;
         default:
             RecordUnknownMessageType(message_type);
@@ -81,8 +83,8 @@ void DeepProcessor::ProcessPriceLevelUpdate(std::span<const std::byte> packet, u
         return;
     }
     ++price_level_update_count_;
-    if (price_level_pool_) {
-        price_level_pool_->Dispatch(update->raw_symbol, *update);
+    if (options_.write_deltas || options_.book_depth > 0) {
+        shard_pool_.Dispatch(update->raw_symbol, *update);
     }
     if (price_level_handler_) {
         price_level_handler_(*update);
@@ -90,17 +92,21 @@ void DeepProcessor::ProcessPriceLevelUpdate(std::span<const std::byte> packet, u
 }
 
 void DeepProcessor::WriteToParquet() {
-    trade_pool_.Close();
-    break_pool_.Close();
-    official_pool_.Close();
-    if (price_level_pool_) {
-        price_level_pool_->Close();
-        WriteShardMapFile(output_dir_, ShardMapTable{"trades", trade_pool_}, ShardMapTable{"breaks", break_pool_},
-                          ShardMapTable{"official_prices", official_pool_},
-                          ShardMapTable{"price_level_updates", *price_level_pool_});
-    } else {
-        WriteShardMapFile(output_dir_, ShardMapTable{"trades", trade_pool_}, ShardMapTable{"breaks", break_pool_},
-                          ShardMapTable{"official_prices", official_pool_});
-    }
+    shard_pool_.Close();
+    WriteShardMapStream(output_dir_, [&](auto& emit_table) {
+        auto write_deep = [&](std::string_view name, DeepTable table) {
+            emit_table(name, [&](auto&& emit) {
+                shard_pool_.ForEachWorker([&](int shard, const DeepShardWorker& worker) {
+                    for (const auto& sym : worker.Symbols(table))
+                        emit(shard, sym);
+                });
+            });
+        };
+        write_deep("trades", DeepTable::Trades);
+        write_deep("breaks", DeepTable::Breaks);
+        write_deep("official_prices", DeepTable::OfficialPrices);
+        if (options_.write_deltas) write_deep("price_level_updates", DeepTable::PriceLevelUpdates);
+        if (options_.book_depth > 0) write_deep("book_l2", DeepTable::BookL2);
+    });
     FlushMessageStats();
 }

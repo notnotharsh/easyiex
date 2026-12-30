@@ -78,6 +78,7 @@ TEST(DeepFuzzCorpus, ReplaysAllSeedFilesSafely) {
     EXPECT_EQ(CountRows(out / "breaks"), 2);
     EXPECT_EQ(CountRows(out / "official_prices"), 2);
     EXPECT_EQ(CountRows(out / "price_level_updates"), 5);
+    EXPECT_GT(CountRows(out / "book_l2"), 0);
 }
 
 TEST(DeepFuzzCorpus, IgnoresTruncatedBlocksWithoutCrashing) {
@@ -117,4 +118,5 @@ TEST(DeepFuzzCorpus, IgnoresTruncatedBlocksWithoutCrashing) {
     EXPECT_EQ(CountRows(out / "breaks"), 0);
     EXPECT_EQ(CountRows(out / "official_prices"), 0);
     EXPECT_EQ(CountRows(out / "price_level_updates"), 0);
+    EXPECT_EQ(CountRows(out / "book_l2"), 0);
 }

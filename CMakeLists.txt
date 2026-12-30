@@ -69,7 +69,6 @@ add_library(easyiex_lib STATIC
     include/processors/deep_processor.h
     include/processors/iex_tp_processor.h
     include/processors/deep_workers/deep_shard_worker.h
-    include/processors/deep_workers/price_level_update_worker.h
     include/processors/tops_workers/symbol_dict_worker.h
     include/processors/tops_workers/quote_update_worker.h
     include/processors/tops_workers/trade_report_worker.h
