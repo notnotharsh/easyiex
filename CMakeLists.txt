@@ -110,6 +110,7 @@ if(EASYIEX_BUILD_TESTS)
 
     add_executable(easyiex_tests
         tests/test_cli_e2e.cc
+        tests/test_deep_e2e.cc
         tests/test_deep_fuzz_corpus.cc
         tests/test_deep_processor.cc
         tests/test_deep_shard_worker.cc
